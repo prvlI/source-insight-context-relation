@@ -49,9 +49,9 @@
 | 右键设为根节点 | 已实现 | 重新生成以该节点为根的树 |
 | 双击节点跳转源码 | 已实现 | 也支持 Enter |
 | 单击节点在 Context 预览 | 已实现 | Context 锁定时禁用 |
-| Multiple Relation Windows | 已实现（标签页） | 每个标签独立关系类型、层级和树；Context 与锁全局共享 |
-| Lock Relation Window | 已实现 | 锁定时光标跟随不替换当前图 |
-| Refresh Relation Window | 已实现 | 清缓存并重查 |
+| Multiple Relation Windows | 已实现 | 最多六个独立标签，支持左右、上下分屏和最大化；Source Insight、Context、Relation 可同时弹出 |
+| Lock Relation Window | 已实现 | 每个标签独立锁定，不随光标、文件保存或重建索引而更新 |
+| Refresh Relation Window | 已实现 | 点击锁旁的刷新按钮只重查对应图；未锁定时保存代码后自动刷新 |
 | Generate Call Tree | 已实现 | 选择函数自动生成调用者树；任意节点可设为根 |
 | 横向图 / 纵向图 | 已实现 | 工具栏布局按钮 |
 | 轮廓（Outline） | 已实现 | 工具栏布局按钮 |
@@ -67,7 +67,7 @@
 | Columns：文件名 / 行号 | 已实现（默认隐藏） | `sourceInsight.showLocations`；按用户要求默认只显示符号名 |
 | 排序 / 列头排序 | 部分实现 | 引用按文件/行号排序；无点击列头排序 |
 | 右键菜单 | 已实现 | 关系类型、设根、预览、展开、打开、复制 |
-| Create Bookmarks from Relation Items | 部分实现 | 提供“复制关系树为文本”；书签交给 VS Code 书签扩展 |
+| Create Bookmarks from Relation Items | 部分实现 | 双击节点跳转到源码后按 `Ctrl+M` 添加书签，尚不支持从图中批量添加 |
 | Print Relation Window | 不适用 | 使用 VS Code/系统打印；未单独实现 |
 | Touch All Files in Relation | 不适用 | VS Code 无 Source Insight 式工程文件时间戳管理 |
 

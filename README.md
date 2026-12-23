@@ -1,5 +1,57 @@
 # Source Insight Context & Relation
 
+**本地增强版 2.1.1-PR.1**，`-PR.` 前是上游基线，后面是本地修订号。扩展显示名、安装清单和 VSIX 文件名使用同一个版本号。沿用原扩展 ID，安装官方版本会覆盖本地改动。
+
+这是 SemVer 预发布版本，排序低于同一基线的正式版。首次从正式版或旧版切换时，建议先卸载旧版再安装本地 VSIX。
+
+## C 符号索引状态
+
+Source Insight 顶栏的实心数据库图标同时显示覆盖率。点击图标可手动重建，悬停查看文件数、待更新数、超限和失败数。
+
+- 红色：尚未建索引或当前覆盖为零。旋转外圈表示正在扫描或更新。
+- 由下往上填充绿色：例如 50% 时下半绿、上半红。全部扫描文件更新完成后显示绿色 100%。
+- 编辑、保存、增删、改名会自动更新。内置 Git 扩展报告分支或 HEAD 提交变化时重新扫描。未锁定的关系图会跟着更新，锁定视图保留快照。
+
+覆盖率只统计工作区扫描范围内的 `.c/.h/.inc/.s/.asm` 文件，不代表整个 Git 仓库的所有文件或每个符号都已正确解析，也不是 clangd 或 CodeGraph 进度。详见[使用说明](docs/USER_GUIDE.md#c-符号索引状态)。
+
+## 分别打开或关闭 Context 和 Relation
+
+- 在 Source Insight 顶栏点击 **Context** 或 **Relation** 分别开关。也可点击对应标题栏的 **×** 关闭，另一栏会自动占满可用宽度。
+- 关闭 Relation 窗口会保留当前会话中的标签、分屏、历史和锁定。标签上的 **×** 则只删除该标签。
+- 两栏都关闭后，可从顶栏单独打开，也可按 `Ctrl+Alt+I` 同时恢复。开关状态按工作区记忆。命令面板中搜索 `Source Insight` 可分别打开或关闭两个窗口。
+- 独立浮窗点 **×** 关闭对应窗口；若希望回到底部面板，请点 **停靠**。
+
+## 同时看多个符号
+
+1. 在代码中选中 A，按 `Ctrl+Alt+I`。点 Relation 标签旁的 `+`，新标签复制当前图，默认不锁定。
+2. 在编辑器里点 B。只有活动且未锁定的标签跟随光标，切回标签 1 仍能看到 A。每个标签独立保存根符号、锁、关系模式、层级、图布局和关系历史。
+3. 点 **左右** 或 **上下**，同时显示最多 6 张图。点击任意分屏激活它，再用上方工具栏切换关系类型或图布局。每张图能单独滚动、折叠、锁定。
+4. 点击某张图的 **⛶** 最大化，点击 **还原** 回到原分屏。**单视图** 则只显示当前标签，并保留旁边的 Context。
+5. 顶栏点 **弹出 ↗** 打开整个 Source Insight。在 Context、Relation 各自的标题栏点 **弹出 ↗** 可分别打开独立窗口。三窗可同时存在，共享同一工作区的数据。窗口重叠时，用 `Alt+Tab` 切换，拖到不同位置。点 **停靠** 或运行 **Source Insight: 全部停靠到底部面板** 返回。若 IDE 不支持自动弹出，可将编辑器标签拖出。
+
+### 单独刷新关系图
+
+- 每张图的 **锁** 旁都有 **刷新**。点击后只更新这张图，不切换活动标签，也不改变锁定状态。
+- **未锁定**：保存代码或重建索引后，可见的图分别自动更新。隐藏的图在重新显示时更新。只有活动视图会跟随光标切换符号。
+- **已锁定**：在代码区点击、选中或悬停到新符号，再点目标图的 **刷新**，即可换符号并继续锁定。比如上下两图分别锁住 A、B，悬停到 C 后点击上图的刷新，结果是 C、B。没有有效符号时重查原图。
+- 悬停需等 IDE 触发悬停事件；若已关闭悬停提示，请单击符号或选中名称。移动光标或改变选区会取消之前的悬停目标。
+
+## 符号高亮与书签
+
+- 在代码区右键可直接选择 **高亮 / 取消高亮当前符号**、**清除所有符号高亮**、**添加 / 编辑书签…** 或 **查看所有书签**。
+- 选中标识符或把光标放在单词上，按 `F8` 高亮，再按一次只取消该符号。不同符号用不同颜色。按完整标识符、区分大小写匹配，不区分同名变量的作用域。
+- 在已保存文件中按 `Ctrl+M`，弹窗同时显示当前行的保存操作和工作区全部书签。输入名称后按 Enter 保存，留空用文件名和行号。当前行已有书签时可直接改名。保存后弹窗保留全部书签，按 Esc 关闭。
+- `Ctrl+Alt+B` 快速切换当前行书签；`Ctrl+Alt+J` 直接搜索全部书签。按名称、路径、行号筛选，回车跳转，或点右侧按钮改名、删除。
+
+`F8` 和 `Ctrl+M` 仅在代码编辑器获得焦点时绑定，可能覆盖 IDE 的“下一个问题”和“切换 Tab 键移动焦点”。用户自定义按键优先。
+
+### 自定义多符号高亮快捷键
+
+1. 安装增强版后，依次按 `Ctrl+K`、`Ctrl+S` 打开“键盘快捷方式”（macOS 用 Cmd 替代 Ctrl）。
+2. 搜索 `@command:sourceInsight.toggleHighlight`（默认 `F8`）、`@command:sourceInsight.clearHighlights`（默认 `Ctrl+Alt+Shift+H`）或 `@command:sourceInsight.addBookmark`（默认 `Ctrl+M`）。
+3. 双击对应命令，按下新组合键，确认没有冲突后按 Enter 保存。两个命令分别设置，编辑器获得焦点时生效。
+4. 要恢复默认值，右键该命令，选择“重置键绑定”。搜索 `sourceInsight` 也可以修改书签等其他命令的快捷键。
+
 > 把 Source Insight 4 的 **Context Window** 和 **Relation Window** 搬到 VS Code 底部面板，并为 C 语言内置了独立的符号数据库（宏、typedef、结构体成员、函数声明/定义、变量、汇编标签）。
 
 ![Source Insight Context & Relation](https://raw.githubusercontent.com/SpiritualHeart/source-insight-context-relation/main/media/preview.png)
@@ -38,10 +90,10 @@
 ## 安装
 
 ```powershell
-code --install-extension source-insight-context-relation-2.1.1.vsix
+cursor --install-extension .\dist-vsix\source-insight-context-relation-2.1.1-PR.1.vsix
 ```
 
-安装后重新加载 VS Code：
+安装后重新加载 Cursor 或 VS Code：
 
 1. 打开 C 工程，等待后台符号索引完成（可在状态栏/输出面板 `Source Insight` 查看）；
 2. 按 `Ctrl+Alt+I` 打开底部面板；
@@ -53,8 +105,15 @@ code --install-extension source-insight-context-relation-2.1.1.vsix
 | --- | --- |
 | 打开 / 聚焦 Context / Relation 面板 | `Ctrl+Alt+I` |
 | 切换光标跟随 | `Ctrl+Alt+F` |
-| 重新分析当前符号 | 面板刷新按钮 |
-| 重建 C 符号索引 | 命令面板 |
+| 高亮 / 取消当前符号 | `F8` |
+| 清除全部高亮 | `Ctrl+Alt+Shift+H` |
+| 新增 / 删除当前行书签 | `Ctrl+Alt+B` |
+| 添加 / 编辑当前行书签并查看列表 | `Ctrl+M` |
+| 打开书签列表 | `Ctrl+Alt+J` |
+| 重命名书签（当前行或弹窗选中项） | `Ctrl+Alt+Shift+R` |
+| 删除书签（当前行或弹窗选中项） | `Ctrl+Alt+Shift+D` |
+| 刷新指定关系图 | 对应视图锁旁的“刷新”按钮 |
+| 重建 C 符号索引 | 顶栏数据库图标或命令面板 |
 
 ## 关系示例
 
@@ -129,11 +188,14 @@ npm install
 npm run check
 npm test
 npm run test:integration   # 虚拟文档 + 自定义 Provider 端到端测试
+npm run test:index         # 临时工作区：覆盖率、文件事件、Git 切分支
 npm run test:cpp           # 本机 ms-vscode.cpptools 真实 C 工程 + 截图
 npm run package
 ```
 
-产物：`dist-vsix/source-insight-context-relation-2.1.1.vsix`。
+产物：`dist-vsix/source-insight-context-relation-2.1.1-PR.1.vsix`。
+
+发布下一次本地修订前运行 `npm run version:local`，只递增 `-PR.` 后的序号。实际合入新版上游后才运行 `npm run version:local -- 2.1.2`，更换基线并从 `-PR.1` 开始。脚本同步更新显示名、安装清单、锁文件和文档。重复执行 `npm run package` 不会改版本。
 
 ## License
 

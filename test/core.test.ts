@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import './bookmarks.test';
+import { IndexCoverage } from '../src/indexCoverage';
 import {
   chooseBestDefinition,
   classifyReference,
@@ -16,11 +20,70 @@ import {
 } from '../src/core';
 
 import {
+  classifyCUse,
   classifyVariableUse,
   parseSourceFile,
 } from '../src/cParser';
 
 import type { SourceLocation } from '../src/protocol';
+
+test('local version increments the PR suffix and restarts it on an upstream change', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'si-version-'));
+  try {
+    for (const file of ['scripts/local-version.cjs', 'package.json', 'package-lock.json', 'README.md', 'docs/USER_GUIDE.md']) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.copyFileSync(file, path.join(root, file));
+    }
+    const read = () => JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    const run = (...args: string[]) => execFileSync(process.execPath, ['scripts/local-version.cjs', ...args], { cwd: root });
+    const [base, revision] = read().version.split('-PR.');
+    const [major, minor, patch] = base.split('.').map(Number);
+    run('bump');
+    assert.equal(read().version, `${base}-PR.${Number(revision) + 1}`);
+    run('check');
+    run('bump', `${major}.${minor}.${patch + 1}`);
+    run('check');
+    const next = `${major}.${minor}.${patch + 1}-PR.1`;
+    assert.equal(read().version, next);
+    assert.ok(read().displayName.includes(next));
+    for (const doc of ['README.md', 'docs/USER_GUIDE.md']) {
+      assert.ok(fs.readFileSync(path.join(root, doc), 'utf8').includes(`-${next}.vsix`));
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('index coverage tracks stale, skipped, failed and removed files without double counting', () => {
+  const index = new IndexCoverage();
+  assert.equal(index.snapshot().phase, 'empty');
+  index.reset(['a', 'a', 'b']);
+  index.set('a', 'current');
+  index.set('b', 'skipped');
+  assert.equal(index.snapshot().percent, 50);
+  assert.equal(index.snapshot().phase, 'partial');
+  index.set('b', 'failed');
+  assert.equal(index.snapshot().skipped, 0);
+  assert.equal(index.snapshot().failed, 1);
+  index.set('a', 'pending');
+  assert.equal(index.snapshot().percent, 0);
+  index.set('a', 'current');
+  index.set('b', undefined);
+  assert.equal(index.snapshot().phase, 'ready');
+  assert.equal(index.snapshot().percent, 100);
+  assert.equal(index.snapshot('error').percent, 0);
+  index.reset();
+  assert.equal(index.snapshot('disabled').percent, 0);
+});
+
+test('large index does not show 100% with a stale file or unfinished merge', () => {
+  const index = new IndexCoverage();
+  for (let i = 0; i < 40001; i++) { index.set(String(i), 'current'); }
+  assert.ok(index.snapshot('building').percent < 100);
+  index.set('1', 'pending');
+  assert.equal(index.snapshot().total, 40001);
+  assert.equal(index.snapshot().percent, 99.9);
+});
 
 function location(
   uri: string,
@@ -88,6 +151,14 @@ test('prototype lines are classified as declarations', () => {
       line,
     );
   }
+});
+
+test('inline callers and local prototypes on the same line stay distinct', () => {
+  const line = 'void f(void) { extern void g(void); g(); }';
+  const prototype = line.indexOf('g(');
+  const call = line.lastIndexOf('g(');
+  assert.equal(classifyCUse(line, prototype, prototype + 1, 'function'), 'declaration');
+  assert.equal(classifyCUse(line, call, call + 1, 'function'), 'call');
 });
 
 test('call expressions are not mistaken for declarations', () => {

@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import { IndexCoverage, type IndexPhase, type IndexStatus } from './indexCoverage';
+import { EXCLUDE_GLOB, SOURCE_GLOB, inIndexScope, watchGitHead } from './indexWatch';
 import {
   classifyCUse,
   classifyVariableUse,
@@ -117,43 +119,72 @@ export class ProjectIndex implements vscode.Disposable {
   private ready = false;
   private disposed = false;
   private readonly watchers: vscode.Disposable[] = [];
+  private readonly coverage = new IndexCoverage();
+  private readonly progress = new vscode.EventEmitter<IndexStatus>();
+  private readonly updated = new vscode.EventEmitter<void>();
+  readonly onProgress = this.progress.event;
+  readonly onUpdated = this.updated.event;
+  private status = this.coverage.snapshot(this.enabled ? 'idle' : 'disabled');
+  private readonly pending = new Map<string, vscode.Uri>();
+  private rescan = false;
+  private timer?: NodeJS.Timeout;
+  private lastReport = 0;
+
+  get indexStatus(): IndexStatus { return this.status; }
+  private get enabled(): boolean {
+    return vscode.workspace.getConfiguration('sourceInsight').get<boolean>('enableProjectIndex') !== false;
+  }
 
   constructor(private readonly log: (message: string) => void) {
+    const watcher = vscode.workspace.createFileSystemWatcher(SOURCE_GLOB);
+    const rescan = () => this.requestScan();
     this.watchers.push(
-      vscode.workspace.onDidSaveTextDocument((document) => {
-        if (!this.isSupportedDocument(document)) {
-          return;
+      this.progress, this.updated, watcher,
+      watcher.onDidChange(uri => this.queue(uri)),
+      watcher.onDidCreate(uri => this.queue(uri)),
+      watcher.onDidDelete(uri => this.queue(uri)),
+      watchGitHead(rescan, log),
+      vscode.workspace.onDidChangeWorkspaceFolders(rescan),
+      vscode.workspace.onDidChangeConfiguration(event => {
+        if (event.affectsConfiguration('sourceInsight.enableProjectIndex') ||
+            event.affectsConfiguration('sourceInsight.maxIndexFileSize')) {
+          this.requestScan(true);
         }
-        this.invalidate(document.uri, document.version);
+      }),
+      vscode.workspace.onDidChangeTextDocument(({document, contentChanges}) => {
+        if (contentChanges.length && this.isSupportedDocument(document)) { this.queue(document.uri, 800); }
+      }),
+      vscode.workspace.onDidCloseTextDocument(document => {
+        const key = document.uri.toString();
+        if (this.isSupportedDocument(document) && (this.pending.has(key) || this.models.get(key)?.version !== -1)) {
+          this.queue(document.uri);
+        }
+      }),
+      vscode.workspace.onDidSaveTextDocument((document) => {
+        if (!this.isSupportedDocument(document)) { return; }
+        if (this.enabled && inIndexScope(document.uri)) {
+          this.queue(document.uri);
+        } else if (this.ready) {
+          void this.loadDocument(document);
+        }
       }),
       vscode.workspace.onDidOpenTextDocument((document) => {
-        if (!this.isSupportedDocument(document) || this.models.has(document.uri.toString())) {
-          return;
-        }
-        if (this.ready) {
-          this.loadDocument(document).catch(() => undefined);
-        }
-      }),
-      vscode.workspace.onDidDeleteFiles((event) => {
-        let changed = false;
-        for (const uri of event.files) {
-          if (this.models.delete(uri.toString())) {
-            changed = true;
-          }
-        }
-        if (changed) {
-          this.rebuildIndexes();
+        if (this.ready && this.isSupportedDocument(document) && !this.models.has(document.uri.toString())) {
+          if (this.enabled && inIndexScope(document.uri)) {
+            if (!this.coverage.has(document.uri.toString())) { this.queue(document.uri); }
+          } else { void this.loadDocument(document); }
         }
       }),
-      vscode.workspace.onDidRenameFiles((event) => {
-        let changed = false;
-        for (const file of event.files) {
-          if (this.models.delete(file.oldUri.toString())) {
-            changed = true;
+      vscode.workspace.onDidCreateFiles(event => event.files.forEach(uri => this.queue(uri))),
+      vscode.workspace.onDidDeleteFiles(event => event.files.forEach(uri => this.queue(uri))),
+      vscode.workspace.onDidRenameFiles(event => {
+        for (const { oldUri, newUri } of event.files) {
+          this.queue(oldUri);
+          this.queue(newUri);
+          if (!isIndexablePath(oldUri.fsPath) && !isIndexablePath(newUri.fsPath) &&
+              [...this.models.keys()].some(key => key.startsWith(`${oldUri.toString()}/`))) {
+            rescan();
           }
-        }
-        if (changed) {
-          this.rebuildIndexes();
         }
       }),
     );
@@ -161,6 +192,8 @@ export class ProjectIndex implements vscode.Disposable {
 
   dispose(): void {
     this.disposed = true;
+    clearTimeout(this.timer);
+    this.pending.clear();
     for (const watcher of this.watchers) {
       watcher.dispose();
     }
@@ -181,107 +214,141 @@ export class ProjectIndex implements vscode.Disposable {
     return this.ready;
   }
 
-  /** Build the project symbol database. Safe to call repeatedly. */
-  async ensureIndexed(): Promise<void> {
-    if (this.ready || this.disposed) {
-      return;
-    }
-    if (this.indexPromise) {
-      return this.indexPromise;
-    }
-    this.indexPromise = this.buildIndex();
-    try {
-      await this.indexPromise;
-    } finally {
-      this.indexPromise = undefined;
-    }
+  private report(phase?: IndexPhase, throttle = false, error?: string): void {
+    if (this.disposed) { return; }
+    const now = Date.now();
+    if (throttle && now - this.lastReport < 100 && phase === this.status.phase) { return; }
+    this.lastReport = now;
+    this.status = this.coverage.snapshot(phase, error);
+    this.progress.fire(this.status);
   }
 
-  private async buildIndex(): Promise<void> {
-    const config = vscode.workspace.getConfiguration('sourceInsight');
-    if (config.get<boolean>('enableProjectIndex') === false) {
-      this.ready = true;
+  private queue(uri: vscode.Uri, delay = 350): void {
+    if (this.disposed || (!this.ready && !this.indexPromise) || !isIndexablePath(uri.fsPath)
+        || !inIndexScope(uri) || !this.enabled) { return; }
+    const key = uri.toString();
+    this.pending.set(key, uri);
+    this.coverage.set(key, 'pending');
+    if (!this.indexPromise && !this.rescan) { this.report('pending', true); }
+    this.schedule(delay);
+  }
+
+  private requestScan(configChanged = false): void {
+    if (this.disposed) { return; }
+    if (!this.ready && !this.indexPromise) {
+      if (configChanged) { this.report(this.enabled ? 'idle' : 'disabled'); }
       return;
     }
-    const started = Date.now();
-    const maxSize = Math.max(64 * 1024, config.get<number>('maxIndexFileSize') ?? 2 * 1024 * 1024);
-    const files = await vscode.workspace.findFiles(
-      '**/*.{c,h,s,S,asm,inc}',
-      '{**/node_modules/**,**/build/**,**/out/**,**/dist/**,**/.git/**,**/Debug/**,**/Release/**}',
-      40000,
-    );
-    const openDocuments = new Map<string, vscode.TextDocument>();
-    for (const document of vscode.workspace.textDocuments) {
-      openDocuments.set(document.uri.toString(), document);
-    }
-    let cursor = 0;
-    const workers = Array.from({ length: Math.min(8, Math.max(1, files.length)) }, async () => {
-      while (!this.disposed) {
-        const index = cursor;
-        cursor += 1;
-        if (index >= files.length) {
-          return;
-        }
-        const uri = files[index];
-        try {
-          const open = openDocuments.get(uri.toString());
-          let text: string;
-          let version: number;
-          if (open) {
-            text = open.getText();
-            version = open.version;
-          } else {
-            const stat = await vscode.workspace.fs.stat(uri);
-            if (stat.size > maxSize) {
-              continue;
-            }
-            const bytes = await vscode.workspace.fs.readFile(uri);
-            text = new TextDecoder('utf-8').decode(bytes);
-            version = -1;
-          }
-          if (!text.trim()) {
-            continue;
-          }
-          const model = parseSourceFile(uri.toString(), uri.fsPath, text);
-          this.models.set(uri.toString(), { model, version });
-        } catch (error) {
-          this.log(`Index file failed: ${uri.fsPath}: ${String(error)}`);
-        }
-      }
-    });
-    await Promise.all(workers);
-    this.rebuildIndexes();
-    this.ready = true;
-    this.log(`Indexed ${this.models.size} files in ${Date.now() - started}ms.`);
+    if (!configChanged && !this.enabled) { return; }
+    this.rescan = true;
+    this.report('scanning');
+    this.schedule(500);
+  }
+
+  private schedule(delay: number): void {
+    if (this.indexPromise) { return; }
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      void this.runQueue().catch(error => this.log(`Index update failed: ${String(error)}`));
+    }, delay);
+  }
+
+  async ensureIndexed(): Promise<void> {
+    if (this.disposed) { return; }
+    if (this.indexPromise) { return this.indexPromise; }
+    if (!this.ready) { this.rescan = true; }
+    if (this.rescan || this.pending.size) { await this.runQueue(); }
   }
 
   async rebuild(): Promise<void> {
-    this.models.clear();
-    this.nameIndex.clear();
-    this.occurrenceIndex.clear();
-    this.ready = false;
-    await this.ensureIndexed();
+    if (this.disposed) { return; }
+    if (!this.indexPromise || this.status.phase === 'updating') { this.rescan = true; }
+    await this.runQueue();
   }
 
-  invalidate(uri: vscode.Uri, version?: number): void {
-    const key = uri.toString();
-    const existing = this.models.get(key);
-    if (!existing && version === undefined) {
-      return;
-    }
-    this.models.delete(key);
-    if (this.ready) {
-      const open = vscode.workspace.textDocuments.find((document) => document.uri.toString() === key);
-      if (open) {
-        this.loadDocument(open).catch(() => undefined);
-      } else {
-        this.removeFromIndexes(key);
+  /** A single writer drains changes received during discovery, parsing and branch switches. */
+  private runQueue(): Promise<void> {
+    if (this.indexPromise) { return this.indexPromise; }
+    clearTimeout(this.timer);
+    this.indexPromise = this.drain().catch(error => {
+      this.ready = false;
+      this.report('error', false, String(error));
+      throw error;
+    }).finally(() => { this.indexPromise = undefined; });
+    return this.indexPromise;
+  }
+
+  private async drain(): Promise<void> {
+    const started = Date.now();
+    while (!this.disposed && (this.rescan || this.pending.size)) {
+      const full = this.rescan;
+      this.rescan = false;
+      let files = [...this.pending.values()];
+      this.pending.clear();
+      if (full) {
+        this.coverage.reset();
+        this.report('scanning');
+        files = this.enabled ? await vscode.workspace.findFiles(SOURCE_GLOB, EXCLUDE_GLOB) : [];
+        if (this.disposed) { return; }
+        this.models.clear();
+        this.nameIndex.clear();
+        this.occurrenceIndex.clear();
+        this.coverage.reset(files.map(uri => uri.toString()));
+        for (const key of this.pending.keys()) { this.coverage.set(key, 'pending'); }
       }
+      await this.parseBatch(files, full ? 'building' : 'updating');
     }
+    if (this.disposed) { return; }
+    this.rebuildIndexes();
+    this.ready = true;
+    this.report(this.enabled ? undefined : 'disabled');
+    this.log(`C index ${this.status.phase}: ${this.status.current}/${this.status.total} files, `
+      + `${this.status.skipped} skipped, ${this.status.failed} failed in ${Date.now() - started}ms.`);
+    this.updated.fire();
   }
 
-  private removeFromIndexes(uri: string): void {
-    this.rebuildIndexes();
+  private async parseBatch(files: vscode.Uri[], phase: 'building' | 'updating'): Promise<void> {
+    this.report(phase);
+    const maxSize = Math.max(65536, vscode.workspace.getConfiguration('sourceInsight')
+      .get<number>('maxIndexFileSize') ?? 2 * 1024 * 1024);
+    const docs = new Map(vscode.workspace.textDocuments.map(doc => [doc.uri.toString(), doc]));
+    const decoder = new TextDecoder('utf-8');
+    let cursor = 0;
+    const worker = async () => {
+      while (!this.disposed && !this.rescan && cursor < files.length) {
+        const uri = files[cursor++];
+        const key = uri.toString();
+        const doc = docs.get(key);
+        try {
+          const stat = await vscode.workspace.fs.stat(uri);
+          if (this.pending.has(key) || this.disposed) { continue; }
+          const dirty = doc?.isDirty && !doc.isClosed;
+          const buffer = dirty ? doc.getText() : undefined;
+          const size = buffer === undefined ? stat.size : Buffer.byteLength(buffer, 'utf8');
+          if (size > maxSize) {
+            this.models.delete(key);
+            this.coverage.set(key, 'skipped');
+          } else {
+            const text = buffer ?? decoder.decode(await vscode.workspace.fs.readFile(uri));
+            if (this.pending.has(key) || this.disposed) { continue; }
+            const model = parseSourceFile(key, uri.fsPath, text);
+            this.models.set(key, { model, version: dirty ? doc.version : -1 });
+            this.coverage.set(key, 'current');
+          }
+        } catch (error) {
+          if (this.pending.has(key) || this.disposed) { continue; }
+          this.models.delete(key);
+          if (error instanceof vscode.FileSystemError && error.code === 'FileNotFound') {
+            this.coverage.set(key, undefined);
+          } else {
+            this.coverage.set(key, 'failed');
+            this.log(`Index file failed: ${uri.fsPath}: ${String(error)}`);
+          }
+        }
+        this.report(phase, true);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(8, files.length) }, worker));
   }
 
   private async loadDocument(document: vscode.TextDocument): Promise<void> {
@@ -304,6 +371,9 @@ export class ProjectIndex implements vscode.Disposable {
   private async ensureModel(uri: vscode.Uri): Promise<CFileModel | undefined> {
     const key = uri.toString();
     const existing = this.models.get(key);
+    // Managed files are read only by the queue. Reopening a clean editor here could
+    // resurrect pre-checkout text or bypass the size limit for a skipped file.
+    if (this.enabled && inIndexScope(uri)) { return existing?.model; }
     if (existing) {
       const open = vscode.workspace.textDocuments.find((document) => document.uri.toString() === key);
       if (open && open.version !== existing.version) {

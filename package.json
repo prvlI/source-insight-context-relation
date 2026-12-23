@@ -1,8 +1,8 @@
 {
   "name": "source-insight-context-relation",
-  "displayName": "Source Insight Context & Relation",
+  "displayName": "Source Insight Context & Relation（本地增强版 2.1.1-PR.1）",
   "description": "Source Insight 4 style Context and Relation windows for VS Code with call trees, configurable depth, callers/callees, locks, and symbol-only graph nodes.",
-  "version": "2.1.1",
+  "version": "2.1.1-PR.1",
   "publisher": "onepiece-tools",
   "license": "MIT",
   "engines": {
@@ -59,6 +59,22 @@
       ]
     },
     "commands": [
+      { "command": "sourceInsight.toggleHighlight", "title": "高亮 / 取消高亮当前符号", "category": "Source Insight" },
+      { "command": "sourceInsight.clearHighlights", "title": "清除所有符号高亮", "category": "Source Insight" },
+      { "command": "sourceInsight.toggleBookmark", "title": "添加 / 删除当前行书签", "category": "Source Insight" },
+      { "command": "sourceInsight.addBookmark", "title": "添加 / 编辑书签…", "category": "Source Insight" },
+      { "command": "sourceInsight.renameBookmark", "title": "重命名书签", "category": "Source Insight" },
+      { "command": "sourceInsight.removeBookmark", "title": "删除书签", "category": "Source Insight" },
+      { "command": "sourceInsight.showBookmarks", "title": "查看所有书签", "category": "Source Insight", "icon": "$(bookmark)" },
+      { "command": "sourceInsight.detach", "title": "弹出 Source Insight 独立窗口", "category": "Source Insight", "icon": "$(multiple-windows)" },
+      { "command": "sourceInsight.detachContext", "title": "弹出 Context 独立窗口", "category": "Source Insight" },
+      { "command": "sourceInsight.detachRelation", "title": "弹出 Relation 独立窗口", "category": "Source Insight" },
+      { "command": "sourceInsight.dock", "title": "全部停靠到底部面板", "category": "Source Insight" },
+      { "command": "sourceInsight.singleRelation", "title": "Relation 单视图", "category": "Source Insight" },
+      { "command": "sourceInsight.splitRelationColumns", "title": "Relation 左右分屏", "category": "Source Insight" },
+      { "command": "sourceInsight.splitRelationRows", "title": "Relation 上下分屏", "category": "Source Insight" },
+      { "command": "sourceInsight.maximizeRelation", "title": "最大化 / 还原当前 Relation 视图", "category": "Source Insight" },
+      { "command": "sourceInsight.selectRelationTab", "title": "选择 Relation 视图", "category": "Source Insight" },
       {
         "command": "sourceInsight.open",
         "title": "Source Insight: 打开上下文 / 关系窗口",
@@ -91,14 +107,16 @@
       },
       {
         "command": "sourceInsight.focusContext",
-        "title": "Source Insight: 聚焦 Context 窗口",
+        "title": "打开 / 聚焦 Context 窗口",
         "category": "Source Insight"
       },
+      { "command": "sourceInsight.closeContext", "title": "关闭 Context 窗口", "category": "Source Insight" },
       {
         "command": "sourceInsight.focusRelation",
-        "title": "Source Insight: 聚焦 Relation 窗口",
+        "title": "打开 / 聚焦 Relation 窗口",
         "category": "Source Insight"
       },
+      { "command": "sourceInsight.closeRelation", "title": "关闭 Relation 窗口（保留标签）", "category": "Source Insight" },
       {
         "command": "sourceInsight.openSettings",
         "title": "Source Insight: 打开设置",
@@ -188,7 +206,7 @@
       },
       {
         "command": "sourceInsight.closeRelationWindow",
-        "title": "Source Insight: 关闭当前 Relation 视图",
+        "title": "关闭当前 Relation 标签",
         "category": "Source Insight",
         "icon": "$(close)"
       },
@@ -211,6 +229,11 @@
     ],
     "menus": {
       "editor/context": [
+        { "command": "sourceInsight.toggleHighlight", "group": "1_sourceInsight@1" },
+        { "command": "sourceInsight.clearHighlights", "group": "1_sourceInsight@2" },
+        { "command": "sourceInsight.addBookmark", "group": "1_sourceInsight@3" },
+        { "command": "sourceInsight.showBookmarks", "group": "1_sourceInsight@4" },
+        { "command": "sourceInsight.toggleBookmark", "group": "1_sourceInsight@5" },
         {
           "command": "sourceInsight.open",
           "group": "navigation@90"
@@ -280,9 +303,19 @@
           "command": "sourceInsight.openUserGuide"
         }
       ],
-      "view/title": []
+      "view/title": [
+        { "command": "sourceInsight.showBookmarks", "when": "view == sourceInsight.contextRelation", "group": "navigation@1" },
+        { "command": "sourceInsight.detach", "when": "view == sourceInsight.contextRelation", "group": "navigation@2" }
+      ]
     },
     "keybindings": [
+      { "command": "sourceInsight.toggleHighlight", "key": "f8", "when": "editorTextFocus" },
+      { "command": "sourceInsight.clearHighlights", "key": "ctrl+alt+shift+h", "mac": "cmd+alt+shift+h", "when": "editorTextFocus" },
+      { "command": "sourceInsight.toggleBookmark", "key": "ctrl+alt+b", "mac": "cmd+alt+b", "when": "editorTextFocus" },
+      { "command": "sourceInsight.addBookmark", "key": "ctrl+m", "when": "editorTextFocus" },
+      { "command": "sourceInsight.showBookmarks", "key": "ctrl+alt+j", "mac": "cmd+alt+j" },
+      { "command": "sourceInsight.renameBookmark", "key": "ctrl+alt+shift+r", "mac": "cmd+alt+shift+r", "when": "editorTextFocus || sourceInsight.bookmarksVisible" },
+      { "command": "sourceInsight.removeBookmark", "key": "ctrl+alt+shift+d", "mac": "cmd+alt+shift+d", "when": "editorTextFocus || sourceInsight.bookmarksVisible" },
       {
         "command": "sourceInsight.open",
         "key": "ctrl+alt+i",
@@ -446,7 +479,7 @@
         "sourceInsight.indexOnStartup": {
           "type": "boolean",
           "default": true,
-          "description": "打开工程后自动在后台建立 .c/.h/.s/.asm 符号索引（类似 Source Insight 的符号数据库）。"
+          "description": "打开工程后在后台建立 .c/.h/.inc/.s/.asm 索引。关闭时在首次查询或手动重建后开始跟踪变化。"
         },
         "sourceInsight.maxIndexFileSize": {
           "type": "number",
@@ -463,8 +496,11 @@
     "check": "tsc --noEmit",
     "test": "node esbuild.mjs --test && node --test dist-test/core.test.cjs",
     "test:integration": "node esbuild.mjs && node test/integration/runTest.js",
+    "test:index": "node esbuild.mjs && node test/integration/runTest.js --index",
     "test:cpp": "node esbuild.mjs && node test/integration/cppTest.js",
-    "package": "npm run check && npm run test && node esbuild.mjs --production && vsce package --no-dependencies --allow-missing-repository --no-rewrite-relative-links --out dist-vsix/source-insight-context-relation-%npm_package_version%.vsix",
+    "version:local": "node scripts/local-version.cjs bump",
+    "prepackage": "node scripts/local-version.cjs check",
+    "package": "npm run check && npm run test && vsce package --no-dependencies --allow-missing-repository --no-rewrite-relative-links --out dist-vsix/",
     "publish:marketplace": "npm run check && npm run test && vsce publish --allow-missing-repository",
     "vscode:prepublish": "node esbuild.mjs --production"
   },

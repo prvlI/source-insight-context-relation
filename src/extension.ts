@@ -1,10 +1,14 @@
 import * as vscode from 'vscode';
 import { SourceInsightController } from './controller';
+import { registerBookmarks } from './bookmarks';
+import { registerHighlights } from './highlights';
 
 const VIEW_ID = 'sourceInsight.contextRelation';
 
 export function activate(context: vscode.ExtensionContext): void {
   const controller = new SourceInsightController(context);
+  registerBookmarks(context);
+  registerHighlights(context);
 
   const register = (command: string, handler: (...args: unknown[]) => unknown): void => {
     context.subscriptions.push(
@@ -21,6 +25,18 @@ export function activate(context: vscode.ExtensionContext): void {
 
   register('sourceInsight.open', async () => {
     await controller.openPanel(undefined, true);
+  });
+  register('sourceInsight.detach', () => controller.detach('both'));
+  register('sourceInsight.detachContext', () => controller.detach('context'));
+  register('sourceInsight.detachRelation', () => controller.detach('relation'));
+  register('sourceInsight.dock', () => controller.dock());
+  register('sourceInsight.singleRelation', () => controller.arrange('single'));
+  register('sourceInsight.splitRelationColumns', () => controller.arrange('columns'));
+  register('sourceInsight.splitRelationRows', () => controller.arrange('rows'));
+  register('sourceInsight.maximizeRelation', () => controller.toggleMaximize());
+  register('sourceInsight.selectRelationTab', async (tabId) => {
+    const id = typeof tabId === 'string' ? tabId : await controller.pickRelationTab();
+    if (id) { await controller.selectRelationTab(id); }
   });
   register('sourceInsight.refresh', async () => {
     await controller.refresh(true);
@@ -40,6 +56,8 @@ export function activate(context: vscode.ExtensionContext): void {
   register('sourceInsight.focusRelation', async () => {
     await controller.focusPane('relation');
   });
+  register('sourceInsight.closeContext', () => controller.setPaneVisible('context', false));
+  register('sourceInsight.closeRelation', () => controller.setPaneVisible('relation', false));
   register('sourceInsight.openSettings', async () => {
     await vscode.commands.executeCommand(
       'workbench.action.openSettings',
@@ -113,6 +131,11 @@ export function activate(context: vscode.ExtensionContext): void {
 
   if (process.env.SOURCE_INSIGHT_TEST === '1') {
     register('sourceInsight.__getState', () => controller.getStateForTests());
+    register('sourceInsight.__tileAction', (type, fromTab) => {
+      if ((type === 'refresh' || type === 'toggleLock') && typeof fromTab === 'string') {
+        return controller.onWebviewMessage({ type, pane: 'relation', fromTab });
+      }
+    });
     register(
       'sourceInsight.__previewNode',
       (nodeId: unknown, siteIndex: unknown) => controller.previewNodeForTests(

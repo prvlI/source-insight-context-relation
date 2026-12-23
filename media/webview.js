@@ -13,7 +13,6 @@
     followButton: $('follow-button'),
     indexButton: $('index-button'),
     settingsButton: $('settings-button'),
-    refreshButton: $('refresh-button'),
     split: $('split'),
     contextPane: $('context-pane'),
     relationPane: $('relation-pane'),
@@ -63,10 +62,6 @@
     collapseAllButton: $('collapse-all-button'),
     relationBody: $('relation-body'),
     relationPlaceholder: $('relation-placeholder'),
-    graphScroll: $('graph-scroll'),
-    graphStage: $('graph-stage'),
-    connectors: $('connectors'),
-    tree: $('tree'),
     relationWarnings: $('relation-warnings'),
     relationFooter: $('relation-footer'),
     relationSummary: $('relation-summary'),
@@ -87,9 +82,6 @@
   let splitRatio = typeof savedState.splitRatio === 'number'
     ? clamp(savedState.splitRatio, 0.28, 0.72)
     : 0.49;
-  let layout = ['horizontal', 'vertical', 'outline'].includes(savedState.layout)
-    ? savedState.layout
-    : 'horizontal';
   let state = {
     status: 'empty',
     loading: false,
@@ -98,17 +90,10 @@
     autoReveal: false,
   };
   let lastContextKey = '';
-  let lastRelationKey = '';
-  let lastRelationIdentity = '';
-  let nodeMap = new Map();
-  let selectedNodeId = '';
-  let collapsedNodes = new Set();
-  let deferredLoading = new Set();
   let menuNodeId = '';
+  let menuTabId = '';
+  const graphs = new Map();
   let toastTimer = 0;
-  let connectorFrame = 0;
-  let resizeObserver = null;
-
   const ROLE_LABEL = {
     definition: '定义',
     declaration: '声明',
@@ -134,7 +119,7 @@
   };
 
   function post(message) {
-    vscode.postMessage(message);
+    vscode.postMessage({ fromTab: state.relation?.activeTabId, ...message });
   }
 
   function escapeHtml(value) {
@@ -159,20 +144,71 @@
 
   function saveUiState() {
     const old = vscode.getState() || {};
-    vscode.setState(Object.assign({}, old, { splitRatio, layout }));
+    vscode.setState(Object.assign({}, old, { splitRatio }));
   }
 
   function hasData() {
     return Boolean(state.context || state.relation);
   }
 
+  function renderPanes() {
+    const host = document.body.dataset.host;
+    const panes = state.panes ?? { context: true, relation: true };
+    const context = panes.context && (host === 'both' || host === 'context');
+    const relation = panes.relation && (host === 'both' || host === 'relation');
+    const display = context && relation ? 'both' : context ? 'context' : relation ? 'relation' : 'none';
+    document.body.dataset.display = display;
+    $('closed-note').hidden = panes.context || panes.relation;
+    $('detached-note').hidden = !panes.context && !panes.relation;
+    for (const button of document.querySelectorAll('[data-toggle-pane]')) {
+      const pane = button.dataset.togglePane;
+      const shown = panes[pane] && !(pane === 'context' && display === 'both' && state.maximized);
+      button.classList.toggle('is-active', shown);
+      button.setAttribute('aria-pressed', String(shown));
+      button.title = `${shown ? '关闭' : '打开'} ${button.textContent}`;
+    }
+    if (!relation) { closeNodeMenu(); }
+    return display;
+  }
+
+  const indexLabels = {
+    idle: '尚未建立', disabled: '工程索引已关闭', scanning: '正在扫描工作区',
+    building: '正在重建', updating: '正在增量更新', pending: '文件有变化，等待更新',
+    ready: '已覆盖全部扫描文件', partial: '部分文件未覆盖', empty: '未找到可索引文件', error: '扫描失败',
+  };
+  function renderIndex(status) {
+    if (!status) { return; }
+    const { phase, percent, total, current, pending, skipped, failed, error } = status;
+    const busy = ['scanning', 'building', 'updating'].includes(phase);
+    const label = phase === 'scanning' ? '…' : phase === 'disabled' ? '关'
+      : phase === 'error' ? '!' : `${percent}%`;
+    const tooltip = [
+      `C 符号索引 · ${indexLabels[phase]}${total ? `（${current}/${total}，${percent}%）` : ''}`,
+      total && `待更新 ${pending} · 超限跳过 ${skipped} · 失败 ${failed}`,
+      error,
+      '范围：工作区内的 C、头文件和汇编文件，排除构建等目录。覆盖率不代表符号解析准确率。',
+      phase === 'disabled' ? '请在设置中开启 sourceInsight.enableProjectIndex' : !busy && '点击重建 C 符号索引',
+    ].filter(Boolean).join('\n');
+    for (const stop of $('index-fill').children) {
+      stop.setAttribute('offset', `${phase === 'scanning' ? 0 : percent}%`);
+    }
+    $('index-percent').textContent = label;
+    els.indexButton.title = tooltip;
+    els.indexButton.setAttribute('aria-label', tooltip);
+    els.indexButton.setAttribute('aria-busy', String(busy));
+    els.indexButton.disabled = busy;
+  }
+
   function render() {
-    const data = hasData();
+    renderIndex(state.indexStatus);
+    const display = renderPanes();
+    const data = display === 'context' ? Boolean(state.context)
+      : display === 'relation' ? Boolean(state.relation) : hasData();
+    document.body.classList.toggle('maximized', Boolean(state.maximized && state.relation));
     const busy = Boolean(state.loading);
     els.app.classList.toggle('is-empty', !data);
     els.emptyState.hidden = data;
     els.loadingBar.classList.toggle('is-active', busy);
-    els.refreshButton.classList.toggle('is-spinning', busy);
     els.followButton.classList.toggle('is-active', Boolean(state.followCursor));
     els.followButton.setAttribute('aria-pressed', String(Boolean(state.followCursor)));
     els.followButton.title = state.followCursor
@@ -184,21 +220,28 @@
     renderEmptyState(data, busy);
     renderProviderState(data, busy);
 
-    if (!data) {
+    if (!hasData()) {
+      for (const graph of graphs.values()) { graph.dispose(); }
+      graphs.clear();
+      closeNodeMenu();
       return;
     }
-    if (state.context) {
+    if (state.context && (display === 'both' || display === 'context')) {
       renderContext(state.context);
     }
-    if (state.relation) {
+    if (state.relation && (display === 'both' || display === 'relation')) {
       renderRelation(state.relation);
     }
   }
 
   function renderProviderState(data, busy) {
+    const display = document.body.dataset.display;
+    const context = display === 'relation' ? undefined : state.context;
+    const relation = display === 'context' ? undefined : state.relation;
+    els.providerState.hidden = display === 'none';
     els.providerState.classList.toggle('is-busy', busy);
     if (busy) {
-      const name = state.relation?.rootName || state.context?.symbolName || '';
+      const name = relation?.rootName || context?.symbolName || '';
       els.providerState.textContent = name ? `分析 ${name}…` : '正在分析…';
       return;
     }
@@ -206,8 +249,6 @@
       els.providerState.textContent = '等待选择符号';
       return;
     }
-    const context = state.context;
-    const relation = state.relation;
     const kind = context?.kindLabel || relation?.rootKindLabel || '符号';
     els.providerState.textContent = kind;
     els.providerState.title = relation?.rootName || context?.symbolName || '';
@@ -286,6 +327,7 @@
     els.contextNotice.textContent = notice;
 
     const key = [
+      context.filePath,
       context.symbolName,
       context.kindLabel,
       context.activeView,
@@ -388,16 +430,112 @@
 
   /* ------------------------------------------------------------- relation */
 
+  function createTile(tabId) {
+    const tile = $('relation-tile').content.firstElementChild.cloneNode(true);
+    tile.dataset.tabId = tabId;
+    const activate = (event) => {
+      // Toolbar actions target this tile without switching the editor follower.
+      if (event.target.closest('.tile-lock, .relation-refresh')) { return; }
+      if (state.relation?.activeTabId !== tabId) {
+        post({ type: 'selectRelationTab', tabId });
+      }
+    };
+    // Select before forwarding a node action: "root" and child IDs repeat in each graph.
+    tile.addEventListener('click', activate, true);
+    tile.addEventListener('contextmenu', activate, true);
+    tile.addEventListener('keydown', activate, true);
+    tile.querySelector('.tile-lock').addEventListener('click', () => {
+      post({ type: 'toggleLock', pane: 'relation', fromTab: tabId });
+    });
+    tile.querySelector('.relation-refresh').addEventListener('click', () => {
+      post({ type: 'refresh', pane: 'relation', fromTab: tabId });
+    });
+    tile.querySelector('.tile-max').addEventListener('click', () => post({ type: 'maximize', tabId }));
+    $('relation-grid').appendChild(tile);
+    return createRelationGraph(tile, tabId, {
+      escapeAttr, escapeHtml, send: post, closeNodeMenu,
+      openNodeMenu(node, x, y) {
+        menuTabId = tabId;
+        openNodeMenu(node, x, y);
+      },
+    });
+  }
+
+  function renderRefresh(button, view) {
+    button.disabled = Boolean(view.refreshing);
+    button.setAttribute('aria-busy', String(button.disabled));
+    button.title = view.locked
+      ? '用代码区新选中、光标所在或悬停的符号更新此图，保持锁定；无有效符号时重查原图'
+      : `刷新 ${view.rootName} 的关系图 · 保存代码后自动刷新`;
+    button.setAttribute('aria-label', button.title);
+  }
+
+  function renderGrid(relation) {
+    const grid = $('relation-grid');
+    const mode = state.maximized || relation.tabs.length === 1 ? 'single' : state.arrangement;
+    grid.dataset.arrange = mode;
+    els.relationLock.hidden = els.relationRefreshButton.hidden = mode !== 'single';
+    renderRefresh(els.relationRefreshButton, relation);
+    grid.style.setProperty('--tile-count', String(relation.tabs.length));
+    for (const button of document.querySelectorAll('[data-arrange]')) {
+      const selected = button.dataset.arrange === mode && !state.maximized;
+      button.classList.toggle('is-active', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    }
+    const maximize = $('maximize-relation');
+    maximize.textContent = state.maximized ? '还原' : '⛶';
+    maximize.title = state.maximized ? '还原原来的排列' : '最大化当前视图';
+    maximize.setAttribute('aria-label', maximize.title);
+    const visible = new Map([relation, ...(state.otherRelations ?? [])].map(view => [view.activeTabId, view]));
+    for (const [id, graph] of graphs) {
+      if (!relation.tabs.some(tab => tab.id === id)) {
+        graph.dispose();
+        graphs.delete(id);
+      } else {
+        graph.tile.hidden = !visible.has(id);
+      }
+    }
+    if (menuTabId && menuTabId !== relation.activeTabId) { closeNodeMenu(); }
+    relation.tabs.forEach((tab, index) => {
+      const view = visible.get(tab.id);
+      if (!view) { return; }
+      if (!graphs.has(tab.id)) { graphs.set(tab.id, createTile(tab.id)); }
+      const graph = graphs.get(tab.id);
+      const tile = graph.tile;
+      tile.style.order = String(index);
+      tile.classList.toggle('is-active', tab.active);
+      const name = tile.querySelector('.tile-name');
+      name.textContent = tab.label;
+      name.title = `${tab.label} · ${view.depth} 层 · ${countSummary(view)}`;
+      const lock = tile.querySelector('.tile-lock');
+      lock.textContent = tab.locked ? '🔒' : '🔓';
+      lock.title = tab.locked ? '解锁此视图，恢复自动刷新' : '锁定此视图，仅手动刷新';
+      lock.setAttribute('aria-label', lock.title);
+      lock.setAttribute('aria-pressed', String(tab.locked));
+      renderRefresh(tile.querySelector('.relation-refresh'), view);
+      graph.update(view);
+    });
+  }
+
   function renderRelationTabs(relation) {
     const tabs = relation.tabs || [];
-    els.relationTabList.innerHTML = tabs.map((tab) => (
+    const changed = els.relationTabList.querySelector('.is-active')?.dataset.tabId !== relation.activeTabId;
+    const html = tabs.map((tab) => (
       `<button class="relation-tab${tab.active ? ' is-active' : ''}" type="button" role="tab" aria-selected="${tab.active}" data-tab-id="${escapeAttr(tab.id)}" title="${escapeAttr(tab.label)}">` +
+        (tab.locked ? '<span aria-label="已锁定" title="已锁定">🔒</span>' : '') +
         `<span class="relation-tab-label">${escapeHtml(tab.label)}</span>` +
         (tabs.length > 1
           ? `<span class="relation-tab-close" data-close-tab="${escapeAttr(tab.id)}" title="关闭此视图">×</span>`
           : '') +
       '</button>'
     )).join('');
+    if (els.relationTabList.dataset.html !== html) {
+      els.relationTabList.innerHTML = html;
+      els.relationTabList.dataset.html = html;
+    }
+    if (changed) {
+      els.relationTabList.querySelector('.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
     els.newRelationTab.disabled = tabs.length >= 6;
   }
 
@@ -423,8 +561,8 @@
       ['vertical', els.layoutVertical],
       ['outline', els.layoutOutline],
     ]) {
-      button.classList.toggle('is-active', layout === value);
-      button.setAttribute('aria-pressed', String(layout === value));
+      button.classList.toggle('is-active', relation.layout === value);
+      button.setAttribute('aria-pressed', String(relation.layout === value));
     }
 
     const options = relation.availableModes
@@ -438,35 +576,7 @@
 
     renderWarnings(relation.warnings);
     els.relationFooter.hidden = false;
-    els.graphScroll.hidden = false;
-    const graph = relation.graph || {};
-    els.tree.style.setProperty('--si-tree-gap', `${Number(graph.spacing) || 40}px`);
-    els.tree.classList.toggle('no-shadow', graph.shadow === false);
-
-    const identity = [relation.rootName, relation.mode, relation.depth].join(':');
-    if (identity !== lastRelationIdentity) {
-      lastRelationIdentity = identity;
-      collapsedNodes.clear();
-      deferredLoading.clear();
-      selectedNodeId = '';
-    }
-
-    const fingerprint = relationFingerprint(relation);
-    if (fingerprint !== lastRelationKey) {
-      lastRelationKey = fingerprint;
-      nodeMap = new Map();
-      nodeMap.set(relation.root.id, relation.root);
-      if (relation.declaration) {
-        nodeMap.set(relation.declaration.id, relation.declaration);
-      }
-      for (const node of relation.left) {
-        indexNodes(node);
-      }
-      for (const node of relation.right) {
-        indexNodes(node);
-      }
-      renderRelationTree(relation);
-    }
+    renderGrid(relation);
   }
 
   function countSummary(relation) {
@@ -497,302 +607,6 @@
     return `引用 ${relation.counts.references} · 节点 ${relation.totalNodes}`;
   }
 
-  function relationFingerprint(relation) {
-    const parts = [
-      layout,
-      relation.mode,
-      relation.depth,
-      relation.root.id,
-      [...collapsedNodes].sort().join(','),
-      [...deferredLoading].sort().join(','),
-    ];
-    const walk = (node) => {
-      parts.push(node.id, node.name, node.count || 0, node.children.length);
-      for (const child of node.children) {
-        walk(child);
-      }
-    };
-    walk(relation.root);
-    if (relation.declaration) {
-      parts.push(relation.declaration.id);
-    }
-    for (const node of relation.left) {
-      walk(node);
-    }
-    for (const node of relation.right) {
-      walk(node);
-    }
-    return parts.join('|');
-  }
-
-  function indexNodes(node) {
-    nodeMap.set(node.id, node);
-    for (const child of node.children) {
-      indexNodes(child);
-    }
-  }
-
-  function renderRelationTree(relation) {
-    if (layout === 'outline') {
-      els.tree.className = 'tree outline-layout';
-      els.tree.innerHTML = renderOutline(relation);
-    } else if (layout === 'vertical') {
-      els.tree.className = 'tree vertical-layout';
-      els.tree.innerHTML = renderVertical(relation);
-    } else {
-      els.tree.className = 'tree horizontal-layout' + (relation.mode === 'both' ? ' is-both' : '');
-      els.tree.innerHTML = renderHorizontal(relation);
-    }
-    els.connectors.hidden = layout === 'outline';
-    const graph = state.relation && state.relation.graph;
-    els.tree.classList.toggle('no-shadow', Boolean(graph && graph.shadow === false));
-    restoreSelection();
-    scheduleConnectors();
-  }
-
-  function renderHorizontal(relation) {
-    const left = relation.mode === 'both'
-      ? `<div class="forest-col is-left" data-parent-id="root" data-side="left">${renderForest(relation.left, 'left')}</div>`
-      : '';
-    const declaration = relation.declaration ? declarationCard(relation.declaration) : '';
-    const right = `<div class="forest-col is-right" data-parent-id="root" data-side="right">${declaration}${renderForest(relation.right, 'right')}</div>`;
-    return `${left}<div class="root-col">${rootCard(relation.root)}</div>${right}`;
-  }
-
-  function renderVertical(relation) {
-    const root = `<div class="root-col">${rootCard(relation.root)}</div>`;
-    if (relation.mode === 'both') {
-      return (
-        root +
-        '<div class="vertical-sections">' +
-          `<section class="vertical-section"><div class="section-heading">调用者 <span>${relation.counts.callers}</span></div>${renderForest(relation.left, 'left')}</section>` +
-          `<section class="vertical-section"><div class="section-heading">被调用 <span>${relation.counts.callees}</span></div>${relation.declaration ? declarationCard(relation.declaration) : ''}${renderForest(relation.right, 'right')}</section>` +
-        '</div>'
-      );
-    }
-    const declaration = relation.declaration ? declarationCard(relation.declaration) : '';
-    return (
-      root +
-      '<div class="vertical-sections single">' +
-        `<section class="vertical-section">${declaration}${renderForest(relation.right, 'right')}${relation.left.length ? renderForest(relation.left, 'left') : ''}</section>` +
-      '</div>'
-    );
-  }
-
-  function renderOutline(relation) {
-    const declaration = relation.declaration
-      ? outlineRow(relation.declaration, 0, 'declaration-row')
-      : '';
-    if (relation.mode === 'both') {
-      return (
-        `<div class="outline-root">${outlineRoot(relation.root)}</div>` +
-        `<div class="outline-section-title">调用者</div>${renderOutlineNodes(relation.left, 0)}` +
-        `<div class="outline-section-title">被调用</div>${declaration}${renderOutlineNodes(relation.right, 0)}`
-      );
-    }
-    return (
-      `<div class="outline-root">${outlineRoot(relation.root)}</div>` +
-      declaration +
-      renderOutlineNodes(relation.right, 0) +
-      renderOutlineNodes(relation.left, 0)
-    );
-  }
-
-  function renderOutlineNodes(nodes, depth) {
-    return nodes.map((node) => {
-      const children = collapsedNodes.has(node.id)
-        ? ''
-        : renderOutlineNodes(node.children, depth + 1);
-      return outlineRow(node, depth) + children;
-    }).join('');
-  }
-
-  function outlineRoot(root) {
-    return (
-      `<div class="outline-root-row" data-node-id="${escapeAttr(root.id)}" tabindex="0">` +
-        '<span class="outline-glyph">◆</span>' +
-        `<span class="outline-name">${escapeHtml(root.name)}</span>` +
-        `<span class="outline-kind">${escapeHtml(root.kindLabel)}</span>` +
-      '</div>'
-    );
-  }
-
-  function outlineRow(node, depth, extraClass = '') {
-    const collapsed = collapsedNodes.has(node.id);
-    const hasChildren = node.children.length > 0;
-    const chevron = hasChildren || node.expandable
-      ? `<button class="outline-chevron${collapsed ? ' is-collapsed' : ''}" data-chevron-id="${escapeAttr(node.id)}" type="button" title="${collapsed ? '展开' : '收起'}">${collapsed ? '▸' : '▾'}</button>`
-      : '<span class="outline-chevron-placeholder"></span>';
-    const badges = nodeBadges(node);
-    const sites = renderNodeSites(node);
-    return (
-      `<div class="outline-row ${extraClass}${collapsed ? ' is-collapsed' : ''}" style="--outline-depth:${depth}" data-wrap-id="${escapeAttr(node.id)}" data-node-id="${escapeAttr(node.id)}" tabindex="0">` +
-        `<span class="outline-indent"></span>${chevron}` +
-        `<span class="outline-glyph">${nodeGlyph(node)}</span>` +
-        `<span class="outline-name">${escapeHtml(node.name)}</span>` +
-        badges +
-      '</div>' +
-      (sites
-        ? `<div class="outline-sites" style="--outline-depth:${depth}">${sites}</div>`
-        : '')
-    );
-  }
-
-  function rootCard(root) {
-    const tags = Array.isArray(root.tags)
-      ? root.tags
-        .filter((tag) => tag !== '声明' && tag !== '定义')
-        .map((tag) => `<span class="tag-badge">${escapeHtml(tag)}</span>`)
-        .join('')
-      : '';
-    return (
-      `<div class="root-card" data-node-id="${escapeAttr(root.id)}" tabindex="0" role="button" title="${escapeAttr(root.name)}">` +
-        '<div class="root-eyebrow"><span class="root-role">定义</span></div>' +
-        `<div class="root-name">${nodeGlyph(root)}<span>${escapeHtml(root.name)}</span></div>` +
-        `<div class="root-kind">${escapeHtml(root.kindLabel)}${tags ? `<span class="root-tags">${tags}</span>` : ''}</div>` +
-      '</div>'
-    );
-  }
-
-  function declarationCard(node) {
-    return (
-      `<div class="declaration-card" data-node-id="${escapeAttr(node.id)}" tabindex="0" role="button" title="${escapeAttr(node.name)}">` +
-        '<span class="declaration-glyph">◇</span>' +
-        `<span class="declaration-name">${escapeHtml(node.name)}</span>` +
-        '<span class="mini-badge">声明</span>' +
-      '</div>'
-    );
-  }
-
-  function renderForest(nodes, side) {
-    return nodes.map((node) => renderTreeNode(node, side)).join('');
-  }
-
-  function renderTreeNode(node, side) {
-    const collapsed = collapsedNodes.has(node.id);
-    const hasChildren = node.children.length > 0;
-    const loading = deferredLoading.has(node.id);
-    let chevron = '';
-    if (hasChildren || node.expandable) {
-      const glyph = loading ? '…' : collapsed ? '▸' : hasChildren ? '▾' : '+';
-      chevron = `<button class="chevron${collapsed ? ' is-collapsed' : ''}${loading ? ' is-loading' : ''}" data-chevron-id="${escapeAttr(node.id)}" type="button" title="${collapsed ? '展开' : hasChildren ? '收起' : '展开'}">${glyph}</button>`;
-    }
-    const children = hasChildren
-      ? `<div class="node-children" data-parent-id="${escapeAttr(node.id)}" data-side="${escapeAttr(side)}">${renderForest(node.children, side)}</div>`
-      : '';
-    return (
-      `<div class="tree-node${collapsed ? ' is-collapsed' : ''}" data-wrap-id="${escapeAttr(node.id)}">` +
-        `<div class="node-card role-${escapeAttr(node.role)}${node.cycle ? ' is-cycle' : ''}" data-node-id="${escapeAttr(node.id)}" tabindex="0" role="button" title="${escapeAttr(node.name)}">` +
-          chevron +
-          `<span class="node-glyph">${nodeGlyph(node)}</span>` +
-          `<span class="node-main">` +
-            `<span class="node-name">${escapeHtml(node.name)}</span>` +
-            (node.locationLabel ? `<span class="node-location">${escapeHtml(node.locationLabel)}</span>` : '') +
-            renderNodeSites(node) +
-          '</span>' +
-          nodeBadges(node, true) +
-        '</div>' +
-        children +
-      '</div>'
-    );
-  }
-
-  function renderNodeSites(node) {
-    if (!Array.isArray(node.sites) || node.sites.length === 0) {
-      return '';
-    }
-    const rows = node.sites.map((site, index) => {
-      const role = site.role === 'call'
-        ? '调用'
-        : site.role === 'read'
-          ? '读'
-          : site.role === 'write'
-            ? '写'
-            : site.role === 'address'
-              ? '取址'
-              : '引用';
-      return `<button class="node-site role-${escapeAttr(site.role)}" type="button" data-site-node-id="${escapeAttr(node.id)}" data-site-index="${index}" title="在 Context 中查看第 ${site.line} 行">` +
-        `<span class="node-site-label">Line</span><span class="node-site-line">${site.line}</span><span class="node-site-role">${role}</span>` +
-        '</button>';
-    });
-    return `<span class="node-sites">${rows.join('')}</span>`;
-  }
-
-  function nodeGlyph(node) {
-    if (node.role === 'definition') {
-      return '◆';
-    }
-    if (node.role === 'declaration') {
-      return '◇';
-    }
-    if (node.role === 'type') {
-      return 'T';
-    }
-    if (node.role === 'instance') {
-      return (node.tags || []).some((tag) => tag.indexOf('指针') >= 0) ? '*' : 'S';
-    }
-    if (node.role === 'member') {
-      return '·';
-    }
-    const kind = node.kindLabel || '';
-    if (kind.indexOf('函数式宏') >= 0 || kind.indexOf('宏') >= 0) {
-      return 'M';
-    }
-    if (kind.indexOf('结构体') >= 0) {
-      return 'S';
-    }
-    if (kind.indexOf('联合体') >= 0) {
-      return 'U';
-    }
-    if (kind.indexOf('枚举') >= 0) {
-      return 'E';
-    }
-    if (kind.indexOf('别名') >= 0) {
-      return 't';
-    }
-    if (kind.indexOf('汇编标签') >= 0) {
-      return '@';
-    }
-    if (node.isFunction) {
-      return 'ƒ';
-    }
-    if (node.isVariable) {
-      return (node.tags || []).some((tag) => tag.indexOf('指针') >= 0) ? '*' : 'v';
-    }
-    return '·';
-  }
-
-  function nodeBadges(node, compact = false) {
-    const parts = [];
-    if (node.count && node.count > 1) {
-      parts.push(`<span class="count-badge">×${node.count}</span>`);
-    }
-    if (node.readCount) {
-      parts.push(`<span class="count-badge read">读×${node.readCount}</span>`);
-    }
-    if (node.writeCount) {
-      parts.push(`<span class="count-badge write">写×${node.writeCount}</span>`);
-    }
-    if (node.cycle) {
-      parts.push('<span class="cycle-badge">循环</span>');
-    }
-    if (!compact && node.role === 'declaration') {
-      parts.push('<span class="mini-badge">声明</span>');
-    }
-    if (Array.isArray(node.tags)) {
-      for (const tag of node.tags) {
-        if (tag === '声明' || tag === '定义') {
-          continue;
-        }
-        parts.push(`<span class="tag-badge">${escapeHtml(tag)}</span>`);
-      }
-    }
-    if (parts.length === 0) {
-      return '';
-    }
-    return `<span class="node-badges">${parts.join('')}</span>`;
-  }
-
   function renderWarnings(warnings) {
     if (!warnings || warnings.length === 0) {
       els.relationWarnings.hidden = true;
@@ -802,138 +616,6 @@
     els.relationWarnings.hidden = false;
     els.relationWarnings.innerHTML =
       `<details class="warnings"><summary>⚠ ${warnings.length} 条提示</summary><ul>${warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join('')}</ul></details>`;
-  }
-
-  function restoreSelection() {
-    if (!selectedNodeId) {
-      return;
-    }
-    const node = els.tree.querySelector(`[data-node-id="${cssEscape(selectedNodeId)}"]`);
-    if (node) {
-      node.classList.add('is-selected');
-    } else {
-      selectedNodeId = '';
-    }
-  }
-
-  function cssEscape(value) {
-    if (window.CSS && typeof window.CSS.escape === 'function') {
-      return window.CSS.escape(value);
-    }
-    return String(value).replace(/["\\]/g, '\\$&');
-  }
-
-  /* ------------------------------------------------------------- connectors */
-
-  function scheduleConnectors() {
-    window.cancelAnimationFrame(connectorFrame);
-    connectorFrame = window.requestAnimationFrame(drawConnectors);
-    if (resizeObserver) {
-      resizeObserver.disconnect();
-    }
-    if (typeof ResizeObserver === 'function') {
-      resizeObserver = new ResizeObserver(() => {
-        window.cancelAnimationFrame(connectorFrame);
-        connectorFrame = window.requestAnimationFrame(drawConnectors);
-      });
-      resizeObserver.observe(els.tree);
-      resizeObserver.observe(els.graphScroll);
-    }
-  }
-
-  function drawConnectors() {
-    if (layout === 'outline' || els.graphScroll.hidden) {
-      els.connectors.innerHTML = '';
-      return;
-    }
-    const graph = (state.relation && state.relation.graph) || {};
-    const lineStyle = graph.lineStyle || 'elbow';
-    const arrows = graph.arrows !== false;
-    const stageRect = els.graphStage.getBoundingClientRect();
-    const width = Math.max(els.graphStage.scrollWidth, els.graphScroll.clientWidth);
-    const height = Math.max(els.graphStage.scrollHeight, els.graphScroll.clientHeight);
-    els.connectors.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    els.connectors.setAttribute('width', String(width));
-    els.connectors.setAttribute('height', String(height));
-    els.connectors.style.width = `${width}px`;
-    els.connectors.style.height = `${height}px`;
-    const parts = [];
-    if (arrows) {
-      parts.push(
-        '<defs><marker id="si-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">' +
-          '<path d="M 0 0 L 8 4 L 0 8 Z" fill="currentColor" stroke="none"/>' +
-        '</marker></defs>',
-      );
-    }
-    const marker = arrows ? ' marker-end="url(#si-arrow)"' : '';
-
-    const wrappers = els.tree.querySelectorAll('[data-parent-id]');
-    for (const wrapper of wrappers) {
-      const parentId = wrapper.dataset.parentId;
-      const parent = els.tree.querySelector(`[data-node-id="${cssEscape(parentId)}"]`);
-      if (!parent) {
-        continue;
-      }
-      const side = wrapper.dataset.side || 'right';
-      const parentRect = parent.getBoundingClientRect();
-      const children = [...wrapper.children].filter((child) =>
-        child.classList.contains('tree-node') || child.classList.contains('declaration-card'),
-      );
-      for (const child of children) {
-        if (child.classList.contains('is-collapsed')) {
-          continue;
-        }
-        const card = child.classList.contains('tree-node')
-          ? child.querySelector(':scope > .node-card')
-          : child;
-        if (!card) {
-          continue;
-        }
-        const childRect = card.getBoundingClientRect();
-        if (childRect.width === 0 || childRect.height === 0) {
-          continue;
-        }
-        if (layout === 'horizontal') {
-          const isLeft = side === 'left';
-          const x1 = (isLeft ? parentRect.left : parentRect.right) - stageRect.left;
-          const y1 = parentRect.top + parentRect.height / 2 - stageRect.top;
-          const x2 = (isLeft ? childRect.right : childRect.left) - stageRect.left;
-          const y2 = childRect.top + childRect.height / 2 - stageRect.top;
-          const midX = x1 + (isLeft ? -1 : 1) * Math.max(18, Math.min(52, Math.abs(x2 - x1) * 0.45));
-          let path;
-          if (lineStyle === 'direct') {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-          } else if (lineStyle === 'curve') {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${midX.toFixed(1)} ${y1.toFixed(1)}, ${midX.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-          } else {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} H ${midX.toFixed(1)} V ${y2.toFixed(1)} H ${x2.toFixed(1)}`;
-          }
-          parts.push(`<path d="${path}"${marker}/>`);
-          if (!arrows) {
-            parts.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.2"/>`);
-          }
-        } else {
-          const x1 = parentRect.left + parentRect.width / 2 - stageRect.left;
-          const y1 = parentRect.bottom - stageRect.top;
-          const x2 = childRect.left - stageRect.left;
-          const y2 = childRect.top + childRect.height / 2 - stageRect.top;
-          const midY = y1 + Math.max(12, Math.min(34, (y2 - y1) * 0.45));
-          let path;
-          if (lineStyle === 'direct') {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-          } else if (lineStyle === 'curve') {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-          } else {
-            path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} V ${midY.toFixed(1)} H ${x2.toFixed(1)} V ${y2.toFixed(1)}`;
-          }
-          parts.push(`<path d="${path}"${marker}/>`);
-          if (!arrows) {
-            parts.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.2"/>`);
-          }
-        }
-      }
-    }
-    els.connectors.innerHTML = parts.join('');
   }
 
   /* ------------------------------------------------------------- context menu */
@@ -1013,6 +695,7 @@
   function closeNodeMenu() {
     els.nodeMenu.hidden = true;
     menuNodeId = '';
+    menuTabId = '';
   }
 
   /* ------------------------------------------------------------- syntax */
@@ -1254,7 +937,6 @@
     splitRatio = clamp(ratio, 0.28, 0.72);
     els.split.style.setProperty('--si-context-width', `${(splitRatio * 100).toFixed(3)}%`);
     saveUiState();
-    scheduleConnectors();
   }
 
   function beginResize(event) {
@@ -1276,15 +958,6 @@
     window.addEventListener('pointerup', onUp, { once: true });
   }
 
-  function setLayout(next) {
-    layout = next;
-    saveUiState();
-    if (state.relation) {
-      renderRelation(state.relation);
-    }
-    scheduleConnectors();
-  }
-
   function focusPane(pane) {
     const targetPane = pane === 'context' ? els.contextPane : els.relationPane;
     targetPane.classList.remove('is-focus-flash');
@@ -1295,7 +968,7 @@
     if (pane === 'context') {
       els.codeScroll.focus({ preventScroll: true });
     } else {
-      const root = els.tree.querySelector('.root-card');
+      const root = $('relation-grid').querySelector('.is-active .root-card');
       if (root) {
         root.focus({ preventScroll: true });
       }
@@ -1304,10 +977,21 @@
 
   /* ------------------------------------------------------------- events */
 
-  els.refreshButton.addEventListener('click', () => post({ type: 'refresh' }));
+  for (const button of document.querySelectorAll('[data-toggle-pane]')) {
+    button.addEventListener('click', () => post({
+      type: 'setPaneVisible', pane: button.dataset.togglePane, visible: button.getAttribute('aria-pressed') !== 'true',
+    }));
+  }
+  for (const button of document.querySelectorAll('[data-close-pane]')) {
+    button.addEventListener('click', () => post({ type: 'setPaneVisible', pane: button.dataset.closePane, visible: false }));
+  }
+  for (const button of document.querySelectorAll('[data-detach]')) {
+    button.addEventListener('click', () => post({ type: 'detach', pane: button.dataset.detach }));
+  }
+  $('dock-button').addEventListener('click', () => post({ type: 'dock' }));
   els.indexButton.addEventListener('click', () => post({ type: 'rebuildIndex' }));
   els.settingsButton.addEventListener('click', () => post({ type: 'openSettings' }));
-  els.relationRefreshButton.addEventListener('click', () => post({ type: 'refresh' }));
+  els.relationRefreshButton.addEventListener('click', () => post({ type: 'refresh', pane: 'relation' }));
   els.newRelationTab.addEventListener('click', () => post({ type: 'newRelationTab' }));
   els.relationTabList.addEventListener('click', (event) => {
     const close = event.target.closest('[data-close-tab]');
@@ -1366,30 +1050,17 @@
   els.relationMode.addEventListener('change', () => {
     post({ type: 'setMode', mode: els.relationMode.value });
   });
-  els.layoutHorizontal.addEventListener('click', () => setLayout('horizontal'));
-  els.layoutVertical.addEventListener('click', () => setLayout('vertical'));
-  els.layoutOutline.addEventListener('click', () => setLayout('outline'));
-  els.expandAllButton.addEventListener('click', () => {
-    if (state.relation) {
-      collapsedNodes.clear();
-      post({ type: 'setDepth', depth: state.relation.maxDepth });
-    }
+  for (const button of document.querySelectorAll('[data-arrange]')) {
+    button.addEventListener('click', () => post({ type: 'arrange', arrangement: button.dataset.arrange }));
+  }
+  $('maximize-relation').addEventListener('click', () => {
+    post({ type: 'maximize', tabId: state.relation.activeTabId });
   });
-  els.collapseAllButton.addEventListener('click', () => {
-    if (!state.relation) {
-      return;
-    }
-    const collect = (node) => {
-      if (node.children.length > 0) {
-        collapsedNodes.add(node.id);
-        node.children.forEach(collect);
-      }
-    };
-    state.relation.right.forEach(collect);
-    state.relation.left.forEach(collect);
-    renderRelation(state.relation);
-  });
-
+  els.layoutHorizontal.addEventListener('click', () => post({ type: 'setLayout', layout: 'horizontal' }));
+  els.layoutVertical.addEventListener('click', () => post({ type: 'setLayout', layout: 'vertical' }));
+  els.layoutOutline.addEventListener('click', () => post({ type: 'setLayout', layout: 'outline' }));
+  els.expandAllButton.addEventListener('click', () => graphs.get(state.relation?.activeTabId)?.expandAll());
+  els.collapseAllButton.addEventListener('click', () => graphs.get(state.relation?.activeTabId)?.collapseAll());
   els.splitter.addEventListener('pointerdown', beginResize);
   els.splitter.addEventListener('dblclick', () => setSplitRatio(0.49));
   els.splitter.addEventListener('keydown', (event) => {
@@ -1413,124 +1084,6 @@
     post({ type: 'openContext', line: Number(row.dataset.line) });
   });
 
-  els.tree.addEventListener('click', (event) => {
-    const site = event.target.closest('[data-site-node-id]');
-    if (site) {
-      event.preventDefault();
-      event.stopPropagation();
-      const nodeId = site.dataset.siteNodeId || '';
-      const card = site.closest('[data-node-id]');
-      if (card) {
-        selectedNodeId = nodeId;
-        for (const selected of els.tree.querySelectorAll('.is-selected')) {
-          selected.classList.remove('is-selected');
-        }
-        card.classList.add('is-selected');
-      }
-      post({
-        type: 'previewNode',
-        nodeId,
-        siteIndex: Number(site.dataset.siteIndex || '0'),
-      });
-      return;
-    }
-    const chevron = event.target.closest('[data-chevron-id]');
-    if (chevron) {
-      event.preventDefault();
-      event.stopPropagation();
-      const id = chevron.dataset.chevronId;
-      const node = nodeMap.get(id);
-      if (!node) {
-        return;
-      }
-      if (node.children.length === 0 && node.expandable) {
-        deferredLoading.add(id);
-        post({ type: 'requestExpand', nodeId: id, levels: 1 });
-        if (state.relation) {
-          renderRelation(state.relation);
-        }
-        return;
-      }
-      if (collapsedNodes.has(id)) {
-        collapsedNodes.delete(id);
-      } else {
-        collapsedNodes.add(id);
-      }
-      if (state.relation) {
-        renderRelation(state.relation);
-      }
-      return;
-    }
-    const card = event.target.closest('[data-node-id]');
-    if (!card) {
-      return;
-    }
-    selectedNodeId = card.dataset.nodeId || '';
-    for (const selected of els.tree.querySelectorAll('.is-selected')) {
-      selected.classList.remove('is-selected');
-    }
-    card.classList.add('is-selected');
-    if (selectedNodeId !== 'root') {
-      post({ type: 'previewNode', nodeId: selectedNodeId });
-    }
-  });
-
-  els.tree.addEventListener('dblclick', (event) => {
-    const site = event.target.closest('[data-site-node-id]');
-    if (site) {
-      event.preventDefault();
-      event.stopPropagation();
-      post({
-        type: 'openNode',
-        nodeId: site.dataset.siteNodeId || '',
-        siteIndex: Number(site.dataset.siteIndex || '0'),
-      });
-      return;
-    }
-    const card = event.target.closest('[data-node-id]');
-    if (!card) {
-      return;
-    }
-    post({ type: 'openNode', nodeId: card.dataset.nodeId || '' });
-  });
-
-  els.tree.addEventListener('contextmenu', (event) => {
-    const card = event.target.closest('[data-node-id]');
-    if (!card) {
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    const node = nodeMap.get(card.dataset.nodeId || '');
-    if (!node) {
-      return;
-    }
-    selectedNodeId = node.id;
-    for (const selected of els.tree.querySelectorAll('.is-selected')) {
-      selected.classList.remove('is-selected');
-    }
-    card.classList.add('is-selected');
-    openNodeMenu(node, event.clientX, event.clientY);
-  });
-
-  els.tree.addEventListener('keydown', (event) => {
-    const card = event.target.closest('[data-node-id]');
-    if (!card) {
-      return;
-    }
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      post({ type: 'openNode', nodeId: card.dataset.nodeId || '' });
-    } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
-      event.preventDefault();
-      const node = nodeMap.get(card.dataset.nodeId || '');
-      const rect = card.getBoundingClientRect();
-      if (node) {
-        openNodeMenu(node, rect.left + 12, rect.top + 12);
-      }
-    }
-  });
-
   els.nodeMenu.addEventListener('click', (event) => {
     const button = event.target.closest('[data-menu-action], [data-menu-expand]');
     if (!button) {
@@ -1539,30 +1092,7 @@
     if (!menuNodeId) {
       return;
     }
-    if (button.dataset.menuExpand) {
-      const node = nodeMap.get(menuNodeId);
-      const levels = Number(button.dataset.menuExpand);
-      if (node && levels <= 1 && node.children.length > 0) {
-        collapsedNodes.delete(menuNodeId);
-        if (state.relation) {
-          renderRelation(state.relation);
-        }
-      } else {
-        collapsedNodes.delete(menuNodeId);
-        post({
-          type: 'requestExpand',
-          nodeId: menuNodeId,
-          levels,
-        });
-        deferredLoading.add(menuNodeId);
-      }
-    } else {
-      post({
-        type: 'nodeAction',
-        nodeId: menuNodeId,
-        action: button.dataset.menuAction,
-      });
-    }
+    graphs.get(menuTabId)?.menuAction(button, menuNodeId);
     closeNodeMenu();
   });
 
@@ -1577,28 +1107,19 @@
       window.getSelection().removeAllRanges();
     }
   });
-  els.graphScroll.addEventListener('scroll', closeNodeMenu, { passive: true });
-
   window.addEventListener('message', (event) => {
     const message = event.data;
     if (!message || typeof message !== 'object') {
       return;
     }
+    if (message.type === 'indexStatus') {
+      state.indexStatus = message.status;
+      renderIndex(message.status);
+      return;
+    }
     if (message.type === 'state') {
-      const previousRelation = state.relation;
+      document.body.dataset.host = message.display ?? 'both';
       state = message.state || state;
-      if (
-        previousRelation &&
-        state.relation &&
-        previousRelation.rootName === state.relation.rootName &&
-        previousRelation.mode === state.relation.mode &&
-        previousRelation.depth === state.relation.depth
-      ) {
-        // Preserve expansion state while refreshing the same tree.
-      }
-      if (state.relation) {
-        deferredLoading.clear();
-      }
       render();
       return;
     }
@@ -1606,18 +1127,8 @@
       focusPane(message.pane === 'relation' ? 'relation' : 'context');
       return;
     }
-    if (message.type === 'cycleLayout') {
-      setLayout(
-        layout === 'horizontal'
-          ? 'vertical'
-          : layout === 'vertical'
-            ? 'outline'
-            : 'horizontal',
-      );
-    }
   });
 
-  window.addEventListener('resize', scheduleConnectors);
 
   els.codeScroll.tabIndex = -1;
   setSplitRatio(splitRatio);

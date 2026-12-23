@@ -1,17 +1,25 @@
 import * as crypto from 'node:crypto';
 import * as vscode from 'vscode';
+import type { PaneLayout } from './protocol';
 
 export function getWebviewHtml(
   webview: vscode.Webview,
   extensionUri: vscode.Uri,
+  floating?: PaneLayout,
 ): string {
   const scriptUri = webview.asWebviewUri(
     vscode.Uri.joinPath(extensionUri, 'media', 'webview.js'),
+  );
+  const graphUri = webview.asWebviewUri(
+    vscode.Uri.joinPath(extensionUri, 'media', 'relationGraph.js'),
   );
   const styleUri = webview.asWebviewUri(
     vscode.Uri.joinPath(extensionUri, 'media', 'webview.css'),
   );
   const nonce = crypto.randomBytes(24).toString('base64');
+  const refreshIcon = `<svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">
+    <path d="M13.2 6.2A5.5 5.5 0 1 0 13 10.5"/><path d="M13.2 2.8v3.4H9.8"/>
+  </svg>`;
 
   return /* html */ `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -25,7 +33,7 @@ export function getWebviewHtml(
   <link rel="stylesheet" href="${styleUri}" />
   <title>Source Insight Context &amp; Relation</title>
 </head>
-<body>
+<body data-display="${floating ?? 'both'}" data-host="${floating ?? 'both'}" data-floating="${Boolean(floating)}">
   <div class="app-shell" id="app">
     <div class="loading-bar" id="loading-bar" aria-hidden="true"></div>
 
@@ -37,11 +45,16 @@ export function getWebviewHtml(
           </svg>
         </span>
         <span class="brand-title">Source Insight</span>
-        <span class="brand-subtitle">Context &amp; Relation</span>
+        <div class="pane-switches" role="group" aria-label="显示或关闭窗口">
+          <button class="tool-button" type="button" data-toggle-pane="context" aria-controls="context-pane">Context</button>
+          <button class="tool-button" type="button" data-toggle-pane="relation" aria-controls="relation-pane">Relation</button>
+        </div>
       </div>
       <div class="topbar-right">
         <span class="tracking-state" id="tracking-state" title="自动符号跟踪"></span>
         <div class="provider-state" id="provider-state" title="当前符号"></div>
+        <button class="tool-button" id="dock-button" type="button" title="返回底部面板">${floating ? '停靠' : '全部停靠'}</button>
+        <button class="tool-button" data-detach="both" type="button" title="在独立窗口打开 Source Insight">${floating ? 'Source Insight' : '弹出'} ↗</button>
         <button class="tool-button" id="follow-button" type="button" title="跟随编辑器光标" aria-pressed="true">
           <span class="tool-icon" aria-hidden="true">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">
@@ -51,23 +64,20 @@ export function getWebviewHtml(
           </span>
           <span class="follow-label">跟随</span>
         </button>
-        <button class="tool-button" id="refresh-button" type="button" title="重新分析当前符号">
+        <button class="tool-button" id="index-button" type="button" title="重建 C 符号索引" aria-label="重建 C 符号索引">
           <span class="tool-icon" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">
-              <path d="M13.2 6.2A5.5 5.5 0 1 0 13 10.5"/>
-              <path d="M13.2 2.8v3.4H9.8"/>
+            <svg viewBox="0 0 20 20" width="20" height="20">
+              <defs>
+                <linearGradient id="index-fill" x1="0" y1="100%" x2="0" y2="0">
+                  <stop offset="0%" stop-color="#119849"/>
+                  <stop offset="0%" stop-color="#e33939"/>
+                </linearGradient>
+              </defs>
+              <path fill="url(#index-fill)" d="M2.5 4a7.5 3 0 0 1 15 0v12a7.5 3 0 0 1-15 0z"/>
+              <path fill="none" stroke="white" stroke-opacity=".85" d="M3 4q7 5 14 0M3 10q7 5 14 0"/>
             </svg>
           </span>
-          <span>刷新</span>
-        </button>
-        <button class="tool-button icon-only" id="index-button" type="button" title="重建 C 符号索引">
-          <span class="tool-icon" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.2">
-              <ellipse cx="8" cy="3.7" rx="4.8" ry="1.9"/>
-              <path d="M3.2 3.7v8.6c0 1 2.1 1.9 4.8 1.9s4.8-.9 4.8-1.9V3.7"/>
-              <path d="M3.2 8c0 1 2.1 1.9 4.8 1.9s4.8-.9 4.8-1.9"/>
-            </svg>
-          </span>
+          <span id="index-percent" aria-hidden="true">0%</span>
         </button>
         <button class="tool-button icon-only" id="settings-button" type="button" title="打开 Source Insight 设置">
           <span class="tool-icon" aria-hidden="true">
@@ -95,6 +105,7 @@ export function getWebviewHtml(
               <span id="match-label">1 / 1</span>
               <button class="icon-button tiny" id="match-next" type="button" title="下一个匹配">›</button>
             </span>
+            <button class="tool-button" data-detach="context" type="button" title="在独立窗口打开 Context" aria-label="弹出 Context">弹出 ↗</button>
             <button class="icon-button" id="context-back" type="button" title="Context 后退">
               <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M9.8 3.2 5 8l4.8 4.8"/></svg>
             </button>
@@ -111,6 +122,7 @@ export function getWebviewHtml(
                 <path d="M6.2 3.2H3.4v9.4h9.4V9.8"/><path d="M9.2 2.9h4v4M13 3.1 7.8 8.3"/>
               </svg>
             </button>
+            <button class="icon-button pane-close" data-close-pane="context" type="button" title="关闭 Context" aria-label="关闭 Context">×</button>
           </div>
         </div>
         <div class="context-viewbar" id="context-viewbar">
@@ -144,6 +156,12 @@ export function getWebviewHtml(
         <div class="relation-tabs" id="relation-tabs">
           <div class="relation-tab-list" id="relation-tab-list" role="tablist" aria-label="Relation 视图"></div>
           <button class="relation-tab-add" id="new-relation-tab" type="button" title="新建 Relation 视图">+</button>
+          <div class="segmented arrangement" role="group" aria-label="视图排列方式">
+            <button class="seg-button" data-arrange="single" type="button" title="只显示活动视图">单视图</button>
+            <button class="seg-button" data-arrange="columns" type="button" title="左右并排显示所有视图">左右</button>
+            <button class="seg-button" data-arrange="rows" type="button" title="上下排列显示所有视图">上下</button>
+          </div>
+          <button class="icon-button" id="maximize-relation" type="button" title="最大化当前视图">⛶</button>
         </div>
         <div class="pane-head relation-head">
           <div class="pane-heading">
@@ -152,6 +170,7 @@ export function getWebviewHtml(
             <span class="symbol-badge muted" id="relation-kind-badge" hidden></span>
           </div>
           <div class="pane-head-meta">
+            <button class="tool-button" data-detach="relation" type="button" title="在独立窗口打开 Relation" aria-label="弹出 Relation">弹出 ↗</button>
             <button class="icon-button" id="relation-back" type="button" title="Relation 后退">
               <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M9.8 3.2 5 8l4.8 4.8"/></svg>
             </button>
@@ -163,11 +182,7 @@ export function getWebviewHtml(
                 <rect x="3.4" y="7" width="9.2" height="6.2" rx="1.3"/><path d="M5.3 7V5.3a2.7 2.7 0 0 1 5.4 0V7"/>
               </svg>
             </button>
-            <button class="icon-button" id="relation-refresh-button" type="button" title="刷新 Relation">
-              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2">
-                <path d="M13.2 6.2A5.5 5.5 0 1 0 13 10.5"/><path d="M13.2 2.8v3.4H9.8"/>
-              </svg>
-            </button>
+            <button class="tool-button relation-refresh" id="relation-refresh-button" type="button">${refreshIcon}刷新</button>
             <div class="layout-group" role="group" aria-label="布局">
               <button class="icon-button layout-button" id="layout-horizontal" type="button" title="横向图">
                 <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="6.2" width="3.2" height="3.6" rx=".8"/><rect x="10.8" y="2.2" width="3.2" height="3.6" rx=".8"/><rect x="10.8" y="10.2" width="3.2" height="3.6" rx=".8"/><path d="M5.2 8h2.8V4h2.8M8 8v4h2.8"/></svg>
@@ -179,6 +194,7 @@ export function getWebviewHtml(
                 <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3 4h1M6 4h7M5 8h1M8 8h5M5 12h1M8 12h5"/></svg>
               </button>
             </div>
+            <button class="icon-button pane-close" data-close-pane="relation" type="button" title="关闭 Relation，保留所有标签" aria-label="关闭 Relation">×</button>
           </div>
         </div>
         <div class="relation-options">
@@ -199,12 +215,23 @@ export function getWebviewHtml(
         </div>
         <div class="relation-body" id="relation-body">
           <div class="placeholder" id="relation-placeholder"></div>
-          <div class="graph-scroll" id="graph-scroll" hidden>
-            <div class="graph-stage" id="graph-stage">
-              <svg class="connectors" id="connectors" aria-hidden="true"></svg>
-              <div class="tree" id="tree"></div>
-            </div>
-          </div>
+          <div id="relation-grid"></div>
+          <template id="relation-tile">
+            <section class="relation-tile">
+              <div class="tile-toolbar">
+                <button class="tile-name" type="button"></button>
+                <button class="icon-button tile-lock" type="button"></button>
+                <button class="tool-button relation-refresh" type="button">${refreshIcon}刷新</button>
+                <button class="icon-button tile-max" type="button" title="最大化此视图" aria-label="最大化此视图">⛶</button>
+              </div>
+              <div class="graph-scroll">
+                <div class="graph-stage">
+                  <svg class="connectors" aria-hidden="true"></svg>
+                  <div class="tree"></div>
+                </div>
+              </div>
+            </section>
+          </template>
           <div class="relation-warnings" id="relation-warnings" hidden></div>
         </div>
         <footer class="pane-footer" id="relation-footer" hidden>
@@ -215,6 +242,13 @@ export function getWebviewHtml(
       </section>
     </main>
 
+    <div id="closed-note" hidden>窗口已关闭。点击顶栏的 Context 或 Relation 可单独打开。</div>
+    <div id="detached-note">
+      <div>已弹出。点击下方按钮打开或找回独立窗口，也可用 Alt+Tab 切换。</div>
+      <button class="tool-button" data-detach="both" type="button">Source Insight ↗</button>
+      <button class="tool-button" data-detach="context" type="button">Context ↗</button>
+      <button class="tool-button" data-detach="relation" type="button">Relation ↗</button>
+    </div>
     <div class="empty-state" id="empty-state">
       <div class="empty-icon" aria-hidden="true">
         <svg viewBox="0 0 48 48" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.4">
@@ -276,6 +310,7 @@ export function getWebviewHtml(
       });
     })();
   </script>
+  <script nonce="${nonce}" src="${graphUri}"></script>
   <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;

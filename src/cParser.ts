@@ -344,7 +344,9 @@ export function classifyCUse(
   if (kind === 'function' || kind === 'prototype' || kind === 'label') {
     // A local prototype inside a function body (`extern void f(void);`) is a
     // declaration, not a call site.
-    if (looksLikeFunctionDeclaration(lineText, name)) {
+    // Only inspect the current statement: `void f(void) { g(); }` calls g.
+    const statementStart = Math.max(before.lastIndexOf('{'), before.lastIndexOf('}'), before.lastIndexOf(';')) + 1;
+    if (looksLikeFunctionDeclaration(lineText.slice(statementStart), name)) {
       return 'declaration';
     }
     if (/^\s*\(/.test(after)) {

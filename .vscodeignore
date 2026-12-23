@@ -3,6 +3,7 @@
 .vscode-test/**
 .preview/**
 src/**
+scripts/**
 test/**
 node_modules/**
 dist-test/**

@@ -66,7 +66,12 @@ export interface RelationTabView {
   id: string;
   label: string;
   active: boolean;
+  locked: boolean;
 }
+
+export type Pane = 'context' | 'relation';
+export type PaneLayout = 'both' | Pane;
+export type Arrangement = 'single' | 'columns' | 'rows';
 
 export type RelationMode =
   | 'references'
@@ -142,6 +147,8 @@ export interface RelationCounts {
 }
 
 export interface RelationView {
+  layout: LayoutMessage['layout'];
+  rootKey: string;
   root: RelationNodeView;
   declaration?: RelationNodeView;
   /** Callers side for 'both'; empty for other modes. */
@@ -160,6 +167,7 @@ export interface RelationView {
   totalNodes: number;
   warnings: string[];
   locked: boolean;
+  refreshing: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
   showLocations: boolean;
@@ -172,7 +180,9 @@ export type PanelStatus = 'empty' | 'loading' | 'ready' | 'error';
 export type TrackingMode = 'symbol' | 'enclosing' | 'off';
 
 export interface PanelState {
+  indexStatus?: import('./indexCoverage').IndexStatus;
   revision: number;
+  panes: Record<Pane, boolean>;
   status: PanelStatus;
   loading: boolean;
   followCursor: boolean;
@@ -180,6 +190,9 @@ export interface PanelState {
   autoReveal: boolean;
   context?: ContextView;
   relation?: RelationView;
+  arrangement: Arrangement;
+  maximized: boolean;
+  otherRelations?: RelationView[];
   error?: string;
   notice?: string;
   updatedAt: number;
@@ -292,6 +305,7 @@ export interface SelectRelationTabMessage {
 
 export interface RefreshMessage {
   type: 'refresh';
+  pane?: 'relation';
 }
 
 export interface RebuildIndexMessage {
@@ -321,6 +335,11 @@ export interface ReadyMessage {
 }
 
 export type WebviewMessage =
+  | { type: 'setPaneVisible'; pane: Pane; visible: boolean }
+  | { type: 'arrange'; arrangement: Arrangement }
+  | { type: 'maximize'; tabId: string }
+  | { type: 'detach'; pane: PaneLayout }
+  | { type: 'dock' }
   | OpenNodeMessage
   | PreviewNodeMessage
   | NodeActionMessage
@@ -353,10 +372,8 @@ export interface HostFocusPaneMessage {
 export interface HostStateMessage {
   type: 'state';
   state: PanelState;
+  display: PaneLayout | 'none';
 }
 
-export interface HostCycleLayoutMessage {
-  type: 'cycleLayout';
-}
-
-export type HostMessage = HostStateMessage | HostFocusPaneMessage | HostCycleLayoutMessage;
+export type HostMessage = HostStateMessage | HostFocusPaneMessage
+  | { type: 'indexStatus'; status: import('./indexCoverage').IndexStatus };

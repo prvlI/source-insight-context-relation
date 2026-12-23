@@ -190,7 +190,7 @@ export class SymbolService {
   }
 
   async resolveEditorSymbol(
-    editor: vscode.TextEditor,
+    editor: Pick<vscode.TextEditor, 'document' | 'selection'>,
     trackingMode: TrackingMode,
     allowFallback: boolean,
     isStale: () => boolean,
@@ -401,6 +401,21 @@ export class SymbolService {
     }
     const path = document.uri.fsPath;
     return isCFile(path) || isAsmFile(path);
+  }
+
+  /** Rebind a saved C root after lines move, without following the editor or a namesake in another file. */
+  refreshRoot(symbol: HostSymbol): HostSymbol {
+    const decl = symbol.indexDecl;
+    if (!decl || !this.projectIndex) { return symbol; }
+    const model = this.projectIndex.modelOfUri(decl.fileUri);
+    if (!model) { return symbol; }
+    const matches = this.projectIndex.declarationsOf(decl)
+      .map(entry => entry.decl)
+      .filter(entry => entry.fileUri === decl.fileUri && entry.kind === decl.kind
+        && entry.parentName === decl.parentName && entry.isDefinition === decl.isDefinition);
+    const current = matches.find(entry => declKey(entry) === symbol.indexKey)
+      ?? (matches.length === 1 ? matches[0] : undefined);
+    return current ? this.symbolFromIndex(current, model) : symbol;
   }
 
   private symbolFromIndex(
@@ -1252,7 +1267,7 @@ export class SymbolService {
     return undefined;
   }
 
-  private wordAt(editor: vscode.TextEditor): WordAtCursor | undefined {
+  private wordAt(editor: Pick<vscode.TextEditor, 'document' | 'selection'>): WordAtCursor | undefined {
     const selection = editor.selection;
     if (!selection.isEmpty) {
       const selectedText = editor.document.getText(selection).trim();

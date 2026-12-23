@@ -1,9 +1,12 @@
 import * as vscode from 'vscode';
 import type {
+  Arrangement,
   ContextMatchView,
   ContextView,
   ContextViewKind,
   NodeAction,
+  Pane,
+  PaneLayout,
   PanelState,
   RelationMode,
   RelationNodeView,
@@ -36,10 +39,12 @@ import {
   SymbolService,
 } from './symbolService';
 import { getWebviewHtml } from './webview';
+import { FloatingViews } from './floatingViews';
 import { fileNameFromUri } from './core';
 import { ProjectIndex } from './projectIndex';
 
 const VIEW_ID = 'sourceInsight.contextRelation';
+const PANE_STATE_KEY = 'sourceInsight.openPanes';
 const MAX_DEPTH = 6;
 const WORD_PATTERN = /[\p{L}_$][\p{L}\p{N}_$]*/u;
 
@@ -53,44 +58,53 @@ interface ContextPaneState {
   focus?: ContextFocus;
 }
 
-interface RelationTabState {
-  id: string;
-  mode: RelationMode;
-  depth: number;
+class RelationTabState {
+  layout: RelationView['layout'] = 'horizontal';
+  root?: HostSymbol;
   tree?: HostRelationTree;
+  locked = false;
+  dirty = false;
+  refreshToken?: symbol;
+  history: RelationHistoryEntry[] = [];
+  historyIndex = -1;
+  preview?: ContextPaneState;
+
+  constructor(
+    readonly id: string,
+    public depth: number,
+    public mode: RelationMode = 'references',
+  ) {}
 }
 
 export class SourceInsightController implements vscode.WebviewViewProvider, vscode.Disposable {
   private view: vscode.WebviewView | undefined;
   private webviewReady = false;
-  private viewVisible = false;
+  private readonly windows: FloatingViews;
+  private readonly panes: PanelState['panes'];
+  private get viewVisible(): boolean {
+    return (this.panes.context || this.panes.relation) && Boolean(this.view?.visible || this.windows.visible);
+  }
   private pendingFocus: 'context' | 'relation' | undefined;
   private debounceTimer: NodeJS.Timeout | undefined;
+  private refreshTimer?: NodeJS.Timeout;
   private analysisRevision = 0;
   private lastAnalysisKey = '';
   private lastEditor: vscode.TextEditor | undefined;
+  private hoverTarget?: { document: vscode.TextDocument; version: number; selection: vscode.Selection };
   private suppressFollowUntil = 0;
 
   private followCursor: boolean;
   private autoReveal: boolean;
   private trackingMode: TrackingMode;
-  private relationDepth: number;
-  private relationMode: RelationMode = 'references';
   private contextLocked = false;
-  private relationLocked = false;
-
-  private rootSymbol: HostSymbol | undefined;
-  private matches: ContextMatchView[] = [];
-  private matchSymbols: HostSymbol[] = [];
   private contextState: ContextPaneState | undefined;
-  private relationTree: HostRelationTree | undefined;
-  private relationTabs: RelationTabState[] = [];
-  private activeTabId = 'relation-1';
+  private tab: RelationTabState;
+  private readonly relationTabs: RelationTabState[];
+  private arrangement: Arrangement = 'single';
+  private maximized = false;
   private nextTabNumber = 2;
   private contextHistory: ContextHistoryEntry[] = [];
   private contextHistoryIndex = -1;
-  private relationHistory: RelationHistoryEntry[] = [];
-  private relationHistoryIndex = -1;
 
   private state: PanelState;
   private readonly projectIndex: ProjectIndex;
@@ -103,15 +117,14 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
 
   constructor(private readonly context: vscode.ExtensionContext) {
     const configuration = vscode.workspace.getConfiguration('sourceInsight');
+    const saved = context.workspaceState.get<PanelState['panes']>(PANE_STATE_KEY);
+    this.panes = { context: saved?.context !== false, relation: saved?.relation !== false };
     this.followCursor = configuration.get<boolean>('followCursor') ?? true;
     this.autoReveal = configuration.get<boolean>('autoReveal') ?? false;
     this.trackingMode = readTrackingMode(configuration.get<string>('trackingMode'));
-    this.relationDepth = clampDepth(configuration.get<number>('defaultDepth') ?? 1);
-    this.relationTabs = [{
-      id: this.activeTabId,
-      mode: 'references',
-      depth: this.relationDepth,
-    }];
+    this.tab = new RelationTabState('relation-1', clampDepth(configuration.get<number>('defaultDepth') ?? 1));
+    this.relationTabs = [this.tab];
+    this.lastEditor = vscode.window.activeTextEditor;
 
     this.log = vscode.window.createOutputChannel('Source Insight');
     this.projectIndex = new ProjectIndex(
@@ -124,6 +137,12 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     );
     this.builder = new RelationBuilder(this.service, readConfig);
     this.state = this.emptyState();
+    this.windows = new FloatingViews(
+      context.extensionUri,
+      message => this.receiveMessage(message),
+      () => this.postState(),
+      () => this.openPanel(undefined, false),
+    );
 
     this.statusContext = vscode.window.createStatusBarItem(
       'sourceInsight.context',
@@ -148,21 +167,41 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     this.statusRelation.show();
 
     this.disposables.push(
+      this.windows,
       this.statusContext,
       this.statusRelation,
       this.log,
       this.projectIndex,
+      this.projectIndex.onProgress(status => {
+        const message = { type: 'indexStatus', status } as const;
+        this.windows.broadcast(message);
+        if (this.view && this.webviewReady) { void this.view.webview.postMessage(message); }
+      }),
+      this.projectIndex.onUpdated(() => this.invalidateRelations()),
+      // Remember a deliberate editor hover without displaying a second tooltip or moving the caret.
+      vscode.languages.registerHoverProvider('*', {
+        provideHover: (document, position) => {
+          if (this.viewVisible && this.relationTabs.some(tab => tab.locked) &&
+              this.isSupportedDocument(document) && document.getWordRangeAtPosition(position, WORD_PATTERN) &&
+              vscode.window.visibleTextEditors.some(editor => editor.document === document)) {
+            this.hoverTarget = { document, version: document.version, selection: new vscode.Selection(position, position) };
+          }
+          return undefined;
+        },
+      }),
       vscode.window.onDidChangeActiveTextEditor((editor) => {
-        if (editor) {
+        if (editor && this.isSupportedDocument(editor.document)) {
+          if (editor !== this.lastEditor) { this.hoverTarget = undefined; }
           this.lastEditor = editor;
+          this.onEditorMoved();
         }
-        this.onEditorMoved();
       }),
       vscode.window.onDidChangeTextEditorSelection((event) => {
-        if (event.textEditor === vscode.window.activeTextEditor) {
+        if (event.textEditor === vscode.window.activeTextEditor && this.isSupportedDocument(event.textEditor.document)) {
+          this.hoverTarget = undefined;
           this.lastEditor = event.textEditor;
+          this.onEditorMoved();
         }
-        this.onEditorMoved();
       }),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration('sourceInsight')) {
@@ -184,12 +223,13 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         if (!this.isSupportedDocument(document)) {
           return;
         }
-        this.service.clearCaches();
+        this.invalidateRelations();
         if (this.viewVisible && this.followCursor && this.trackingMode !== 'off') {
           this.scheduleAnalysis(false, 120);
         }
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
+        if (this.hoverTarget?.document === document) { this.hoverTarget = undefined; }
         if (this.lastEditor?.document === document) {
           this.lastEditor = undefined;
         }
@@ -203,7 +243,6 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     _token: vscode.CancellationToken,
   ): Promise<void> {
     this.view = webviewView;
-    this.viewVisible = webviewView.visible;
     this.webviewReady = false;
 
     webviewView.webview.options = {
@@ -214,19 +253,9 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     webviewView.webview.html = getWebviewHtml(webviewView.webview, this.context.extensionUri);
 
     this.disposables.push(
-      webviewView.webview.onDidReceiveMessage((message: WebviewMessage) => {
-        void this.onWebviewMessage(message).catch((error: unknown) => {
-          if (error instanceof AnalysisCancelledError) {
-            return;
-          }
-          const text = error instanceof Error ? error.message : String(error);
-          this.log.appendLine(`Webview action failed: ${text}`);
-          this.showTransientError(`操作失败：${text}`);
-        });
-      }),
+      webviewView.webview.onDidReceiveMessage((message: WebviewMessage) => this.receiveMessage(message)),
       webviewView.onDidChangeVisibility(() => {
-        this.viewVisible = webviewView.visible;
-        if (this.viewVisible) {
+        if (webviewView.visible) {
           this.postState();
           this.flushPendingFocus();
           if (this.followCursor && this.trackingMode !== 'off') {
@@ -238,7 +267,6 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         if (this.view === webviewView) {
           this.view = undefined;
           this.webviewReady = false;
-          this.viewVisible = false;
         }
       }),
     );
@@ -248,7 +276,55 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     }
   }
 
+  private receiveMessage(message: WebviewMessage): void {
+    void this.onWebviewMessage(message).catch((error: unknown) => {
+      if (error instanceof AnalysisCancelledError) { return; }
+      const text = error instanceof Error ? error.message : String(error);
+      this.log.appendLine(`Webview action failed: ${text}`);
+      this.showTransientError(`操作失败：${text}`);
+    });
+  }
+
+  setPaneVisible(pane: Pane, visible: boolean): void {
+    if (pane !== 'context' && pane !== 'relation') { return; }
+    const restore = this.maximized && ((pane === 'context' && visible) || (pane === 'relation' && !visible));
+    if (this.panes[pane] === visible && !restore) { return; }
+    if (restore) { this.maximized = false; }
+    this.panes[pane] = visible;
+    void this.context.workspaceState.update(PANE_STATE_KEY, { ...this.panes });
+    if (!visible) {
+      this.windows.closePane(pane);
+      if (this.pendingFocus === pane) { this.pendingFocus = undefined; }
+      if (pane === 'relation') { this.hoverTarget = undefined; }
+    }
+    this.updatePanels();
+    if (visible && this.viewVisible) { void this.runAnalysis(true, 'missing'); }
+  }
+
+  private restoreIfClosed(): void {
+    if (this.panes.context || this.panes.relation) { return; }
+    this.panes.context = this.panes.relation = true;
+    void this.context.workspaceState.update(PANE_STATE_KEY, { ...this.panes });
+    this.updatePanels();
+  }
+
+  async detach(pane: PaneLayout): Promise<void> {
+    if (pane !== 'both') {
+      this.setPaneVisible(pane, true);
+    } else {
+      this.restoreIfClosed();
+    }
+    this.lastEditor = this.activeEditor();
+    await this.windows.open(pane);
+    if (!this.state.loading) { await this.runAnalysis(true, 'missing'); }
+  }
+
+  async dock(): Promise<void> {
+    await this.windows.dock();
+  }
+
   async openPanel(pane?: 'context' | 'relation', analyze = true): Promise<void> {
+    if (analyze) { this.restoreIfClosed(); }
     this.pendingFocus = pane;
     try {
       await vscode.commands.executeCommand(`${VIEW_ID}.focus`);
@@ -266,7 +342,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   }
 
   async refresh(analyze = true): Promise<void> {
-    if (!this.view) {
+    if (!this.view && !this.windows.visible) {
       await this.openPanel(undefined, analyze);
       return;
     }
@@ -278,6 +354,10 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       }
     }
     if (analyze) {
+      if (this.panes.relation && this.tab.locked && this.tab.tree) {
+        await this.refreshRelation(this.tab, true);
+        return;
+      }
       this.service.clearCaches();
       this.scheduleAnalysis(true);
     }
@@ -296,34 +376,144 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   }
 
   async rebuildIndex(): Promise<void> {
-    await this.openPanel(undefined, false);
+    if (!this.viewVisible) { await this.openPanel(undefined, false); }
     const started = Date.now();
-    await this.projectIndex.rebuild();
-    this.service.clearCaches();
-    const stats = this.projectIndex.stats();
-    vscode.window.setStatusBarMessage(
-      `Source Insight: 已索引 ${stats.files} 个文件 / ${stats.declarations} 个声明（${Date.now() - started}ms）`,
-      5000,
-    );
-    if (this.viewVisible && this.followCursor && this.trackingMode !== 'off') {
+    try {
+      await this.projectIndex.rebuild();
+    } catch (error) {
+      void vscode.window.showErrorMessage(`Source Insight: C 索引重建失败：${String(error)}`);
+      return;
+    }
+    const index = this.projectIndex.indexStatus;
+    const summary = index.phase === 'disabled' ? '工程索引已关闭'
+      : index.phase === 'empty' ? '工作区未找到可索引的源码'
+      : `C 索引 ${index.current}/${index.total} 个文件（${index.percent}%），跳过 ${index.skipped}，失败 ${index.failed}`;
+    vscode.window.setStatusBarMessage(`Source Insight: ${summary}（${Date.now() - started}ms）`, 5000);
+    if (!this.tab.tree && this.viewVisible && this.followCursor && this.trackingMode !== 'off') {
       this.scheduleAnalysis(true);
     }
   }
 
-  async cycleLayout(): Promise<void> {
-    if (!this.view || !this.webviewReady) {
-      return;
+  private invalidateRelations(): void {
+    this.service.clearCaches();
+    for (const tab of this.relationTabs) {
+      if (tab.tree && !tab.locked) { tab.dirty = true; }
     }
-    void this.view.webview.postMessage({ type: 'cycleLayout' });
+    clearTimeout(this.refreshTimer);
+    this.refreshTimer = undefined;
+    this.scheduleRelationRefresh();
+  }
+
+  private scheduleRelationRefresh(): void {
+    if (this.refreshTimer || !this.viewVisible || !this.panes.relation) { return; }
+    const pending = (tab: RelationTabState) => tab.dirty && !tab.locked && !tab.refreshToken
+      && (tab === this.tab || (this.arrangement !== 'single' && !this.maximized));
+    if (!this.relationTabs.some(pending)) { return; }
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      if (!this.viewVisible || !this.panes.relation) { return; }
+      for (const tab of this.relationTabs.filter(pending)) {
+        void this.refreshRelation(tab, false);
+      }
+    }, 250);
+  }
+
+  private async lockedRefreshRoot(previous: HostSymbol, stale: () => boolean): Promise<HostSymbol> {
+    const hover = this.hoverTarget;
+    const target = hover && hover.version === hover.document.version &&
+      vscode.window.visibleTextEditors.some(editor => editor.document === hover.document)
+      ? hover : this.activeEditor();
+    if (target && !target.document.isClosed && this.isSupportedDocument(target.document)) {
+      try {
+        const { symbol } = await this.service.resolveEditorSymbol(target, 'symbol', false, stale);
+        if (!stale()) {
+          await this.service.findDeclarationFromReferences(symbol, stale);
+        }
+        return symbol;
+      } catch (error) {
+        if (!(error instanceof NoSymbolError || error instanceof NoDefinitionError)) { throw error; }
+        if (!stale()) { this.showTransientError(`${error.message} 已改为刷新原符号 ${previous.name}。`); }
+      }
+    }
+    // Whitespace, keywords or an unavailable editor still allow refreshing the pinned graph.
+    return this.service.refreshRoot(previous);
+  }
+
+  // Unlike cursor analysis, refreshing a graph must survive a change of active tab.
+  private async refreshRelation(tab: RelationTabState, manual: boolean): Promise<void> {
+    if (!tab.root || !tab.tree || (!manual && tab.locked)) { return; }
+    if (manual) { this.service.clearCaches(); }
+    const token = Symbol();
+    const previous = tab.tree;
+    const stale = () => tab.refreshToken !== token || !this.relationTabs.includes(tab)
+      || tab.tree !== previous || (!manual && tab.locked);
+    tab.refreshToken = token;
+    tab.dirty = false;
+    this.updatePanels();
+    try {
+      const root = manual && tab.locked
+        ? await this.lockedRefreshRoot(tab.root, stale)
+        : this.service.refreshRoot(tab.root);
+      if (stale()) { return; }
+      const changed = root.key !== tab.root.key;
+      const mode = changed && !availableModesFor(root).some(entry => entry.value === tab.mode)
+        ? defaultModeFor(root) : tab.mode;
+      const tree = await this.builder.build(root, mode, tab.depth, stale);
+      if (stale()) { return; }
+      tab.root = root;
+      tab.tree = tree;
+      tab.mode = mode;
+      if (changed && manual && tab.locked) { this.pushRelationHistory(tab); }
+      if (tab === this.tab) { this.updateStatusBar(); }
+    } catch (error) {
+      if (!stale() && !(error instanceof AnalysisCancelledError)) {
+        const message = `刷新 ${tab.root.name} 失败：${String(error)}`;
+        this.log.appendLine(message);
+        if (manual) { this.showTransientError(message); }
+      }
+    } finally {
+      if (tab.refreshToken === token && this.relationTabs.includes(tab)) {
+        tab.refreshToken = undefined;
+        this.updatePanels();
+      }
+    }
+  }
+
+  async cycleLayout(): Promise<void> {
+    this.tab.layout = this.tab.layout === 'horizontal' ? 'vertical'
+      : this.tab.layout === 'vertical' ? 'outline' : 'horizontal';
+    this.updatePanels();
+  }
+
+  private updatePanels(): void {
+    Object.assign(this.state, this.panelStateFields());
+    this.postState();
+  }
+
+  arrange(arrangement: Arrangement): void {
+    if (!['single', 'columns', 'rows'].includes(arrangement)) { return; }
+    this.arrangement = arrangement;
+    this.maximized = false;
+    this.updatePanels();
+  }
+
+  async toggleMaximize(tabId = this.tab.id): Promise<void> {
+    if (!this.relationTabs.some(tab => tab.id === tabId)) { return; }
+    this.maximized = !this.maximized || this.tab.id !== tabId;
+    if (this.tab.id !== tabId) {
+      await this.selectRelationTab(tabId);
+    } else {
+      this.updatePanels();
+    }
   }
 
   async copyRelationTree(): Promise<void> {
-    if (!this.relationTree) {
+    if (!this.tab.tree) {
       return;
     }
-    const lines: string[] = [this.relationTree.root.name];
-    if (this.relationTree.declaration) {
-      lines.push(`  声明  ${this.relationTree.declaration.name}`);
+    const lines: string[] = [this.tab.tree.root.name];
+    if (this.tab.tree.declaration) {
+      lines.push(`  声明  ${this.tab.tree.declaration.name}`);
     }
     const walk = (nodes: HostNode[], depth: number, arrow: string): void => {
       for (const node of nodes) {
@@ -332,13 +522,18 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         walk(node.children, depth + 1, arrow);
       }
     };
-    walk(this.relationTree.left, 0, '←');
-    walk(this.relationTree.right, 0, '→');
+    walk(this.tab.tree.left, 0, '←');
+    walk(this.tab.tree.right, 0, '→');
     await vscode.env.clipboard.writeText(lines.join('\n'));
     vscode.window.setStatusBarMessage('Source Insight: 关系树已复制为文本', 2200);
   }
 
   async focusPane(pane: 'context' | 'relation'): Promise<void> {
+    if (!this.view && !this.windows.visible) {
+      this.setPaneVisible(pane === 'context' ? 'relation' : 'context', false);
+    }
+    this.setPaneVisible(pane, true);
+    if (this.windows.send(pane, { type: 'focusPane', pane }, true)) { return; }
     this.pendingFocus = pane;
     if (!this.view) {
       await this.openPanel(pane, false);
@@ -350,9 +545,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       }
       this.flushPendingFocus();
     }
-    if (!this.relationTree && !this.contextState) {
-      this.scheduleAnalysis(true);
-    }
+    if (!this.state.loading) { await this.runAnalysis(true, 'missing'); }
   }
 
   async toggleFollow(): Promise<void> {
@@ -372,21 +565,50 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     }
   }
 
-  async toggleLock(pane: 'context' | 'relation'): Promise<void> {
+  async toggleLock(pane: 'context' | 'relation', tabId = this.tab.id): Promise<void> {
+    const target = this.relationTabs.find(tab => tab.id === tabId);
+    if (!target) { return; }
     if (pane === 'context') {
+      if (!this.contextLocked) { this.tab.preview = this.contextState; }
       this.contextLocked = !this.contextLocked;
     } else {
-      this.relationLocked = !this.relationLocked;
+      target.locked = !target.locked;
+      if (!this.relationTabs.some(tab => tab.locked)) { this.hoverTarget = undefined; }
+      target.refreshToken = undefined;
+      target.dirty = !target.locked && Boolean(target.tree);
+      if (target !== this.tab) {
+        this.updatePanels();
+        return;
+      }
     }
+    this.cancelPendingAnalysis();
+    const editor = this.activeEditor();
+    this.lastAnalysisKey = editor ? this.selectionKey(editor) : '';
+    this.publishSnapshot();
+  }
+
+  private cancelPendingAnalysis(): void {
+    this.analysisRevision++;
+    clearTimeout(this.debounceTimer);
+    this.debounceTimer = undefined;
+  }
+
+  private publishSnapshot(): void {
     this.state = {
       ...this.state,
+      revision: this.analysisRevision,
+      loading: false,
+      status: this.tab.tree || this.contextState ? 'ready' : 'empty',
+      updatedAt: Date.now(),
       ...this.panelStateFields(),
     };
+    this.updateStatusBar();
     this.postState();
   }
 
   async newRelationTab(): Promise<void> {
-    if (!this.rootSymbol) {
+    this.setPaneVisible('relation', true);
+    if (!this.tab.root || !this.tab.tree) {
       this.showTransientError('请先分析一个符号。');
       return;
     }
@@ -394,22 +616,22 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       this.showTransientError('最多同时打开 6 个 Relation 视图。');
       return;
     }
-    this.syncActiveTab();
-    const id = `relation-${this.nextTabNumber}`;
-    this.nextTabNumber += 1;
-    this.relationTabs.push({
-      id,
-      mode: this.relationMode,
-      depth: this.relationDepth,
-    });
-    this.activeTabId = id;
-    this.relationTree = undefined;
-    this.resetRelationHistory();
-    await this.rebuildRelation(false);
+    const tab = new RelationTabState(`relation-${this.nextTabNumber++}`, this.tab.depth, this.tab.mode);
+    tab.layout = this.tab.layout;
+    this.maximized = false;
+    // Expansion mutates nodes in place. Preserve parent cycles and the nodeMap
+    // aliases within this copy, but never share mutable branches across tabs.
+    tab.tree = structuredClone(this.tab.tree);
+    tab.root = tab.tree.root.symbol ?? this.tab.root;
+    tab.history = [{ root: tab.root, mode: tab.mode, depth: tab.depth }];
+    tab.historyIndex = 0;
+    tab.preview = this.contextState;
+    this.relationTabs.push(tab);
+    await this.selectRelationTab(tab.id);
   }
 
   async closeActiveRelationTab(): Promise<void> {
-    await this.closeRelationTab(this.activeTabId);
+    await this.closeRelationTab(this.tab.id);
   }
 
   async closeRelationTab(tabId: string): Promise<void> {
@@ -420,9 +642,12 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     if (index < 0) {
       return;
     }
-    this.syncActiveTab();
     this.relationTabs.splice(index, 1);
-    if (this.activeTabId !== tabId) {
+    if (!this.relationTabs.some(tab => tab.locked)) { this.hoverTarget = undefined; }
+    if (this.relationTabs.length === 1) {
+      this.maximized = false;
+    }
+    if (this.tab.id !== tabId) {
       this.state = {
         ...this.state,
         ...this.panelStateFields(),
@@ -432,83 +657,57 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       return;
     }
     const next = this.relationTabs[Math.min(index, this.relationTabs.length - 1)];
-    this.activeTabId = next.id;
-    this.relationMode = next.mode;
-    this.relationDepth = next.depth;
-    this.relationTree = next.tree;
-    if (
-      this.relationTree &&
-      this.rootSymbol &&
-      this.relationTree.root.name === this.rootSymbol.name &&
-      this.relationTree.mode === this.relationMode &&
-      this.relationTree.depth === this.relationDepth
-    ) {
-      this.state = {
-        ...this.state,
-        ...this.panelStateFields(),
-        updatedAt: Date.now(),
-      };
-      this.updateStatusBar();
-      this.postState();
-      return;
-    }
-    this.relationTree = undefined;
-    await this.rebuildRelation(false);
+    await this.selectRelationTab(next.id);
+  }
+
+  async pickRelationTab(): Promise<string | undefined> {
+    const items = this.relationTabsView().map(tab => ({
+      id: tab.id,
+      label: tab.label,
+      description: [tab.active ? '当前' : '', tab.locked ? '已锁定' : ''].filter(Boolean).join(' · '),
+    }));
+    return (await vscode.window.showQuickPick(items, { title: '选择 Relation 视图' }))?.id;
   }
 
   async selectRelationTab(tabId: string): Promise<void> {
-    if (tabId === this.activeTabId) {
+    if (tabId === this.tab.id) {
       return;
     }
     const tab = this.relationTabs.find((entry) => entry.id === tabId);
     if (!tab) {
       return;
     }
-    this.syncActiveTab();
-    this.activeTabId = tab.id;
-    this.relationMode = tab.mode;
-    this.relationDepth = tab.depth;
-    if (
-      tab.tree &&
-      this.rootSymbol &&
-      tab.tree.root.name === this.rootSymbol.name &&
-      tab.tree.mode === this.relationMode &&
-      tab.tree.depth === this.relationDepth
-    ) {
-      this.relationTree = tab.tree;
-      this.state = {
-        ...this.state,
-        ...this.panelStateFields(),
-        updatedAt: Date.now(),
-      };
-      this.updateStatusBar();
-      this.postState();
-      return;
+    this.cancelPendingAnalysis();
+    if (this.panes.context && !this.contextLocked) {
+      this.tab.preview = this.contextState;
+      this.contextState = tab.preview ?? this.contextState;
+      this.resetContextHistory();
     }
-    this.relationTree = undefined;
-    await this.rebuildRelation(false);
+    this.tab = tab;
+    // Refocusing the editor after a tab click isn't a new symbol selection.
+    const editor = this.activeEditor();
+    this.lastAnalysisKey = editor ? this.selectionKey(editor) : '';
+    this.publishSnapshot();
   }
 
   async setRelationMode(mode: RelationMode): Promise<void> {
-    if (!this.rootSymbol) {
+    if (!this.tab.root) {
       return;
     }
-    const available = availableModesFor(this.rootSymbol);
+    const available = availableModesFor(this.tab.root);
     if (!available.some((entry) => entry.value === mode)) {
       this.showTransientError('当前符号不支持该关系类型。');
       return;
     }
-    this.relationMode = mode;
-    await this.rebuildRelation(true);
+    await this.rebuildRelation(true, mode);
   }
 
   async adjustDepth(delta: number): Promise<void> {
-    const next = clampDepth(this.relationDepth + delta);
-    if (next === this.relationDepth) {
+    const next = clampDepth(this.tab.depth + delta);
+    if (next === this.tab.depth) {
       return;
     }
-    this.relationDepth = next;
-    await this.rebuildRelation(true);
+    await this.rebuildRelation(true, this.tab.mode, next);
   }
 
   async goToDefinition(): Promise<void> {
@@ -520,20 +719,15 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   }
 
   async clear(): Promise<void> {
-    this.analysisRevision += 1;
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = undefined;
-    }
-    this.rootSymbol = undefined;
-    this.matches = [];
-    this.matchSymbols = [];
+    this.cancelPendingAnalysis();
+    this.hoverTarget = undefined;
+    this.tab = new RelationTabState(`relation-${this.nextTabNumber++}`, this.tab.depth);
+    this.relationTabs.splice(0, this.relationTabs.length, this.tab);
+    this.maximized = false;
+    this.contextLocked = false;
     this.contextState = undefined;
-    this.relationTree = undefined;
     this.contextHistory = [];
     this.contextHistoryIndex = -1;
-    this.relationHistory = [];
-    this.relationHistoryIndex = -1;
     this.lastAnalysisKey = '';
     this.state = this.emptyState();
     this.updateStatusBar();
@@ -557,26 +751,27 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     };
   } {
     return {
-      state: JSON.parse(JSON.stringify(this.state)) as PanelState,
-      hasSnapshot: Boolean(this.contextState || this.relationTree),
-      debug: this.rootSymbol
+      state: JSON.parse(JSON.stringify({ ...this.state, indexStatus: this.projectIndex.indexStatus })) as PanelState,
+      hasSnapshot: Boolean(this.contextState || this.tab.tree),
+      debug: this.tab.root
         ? {
-            name: this.rootSymbol.name,
-            definition: this.rootSymbol.definition,
-            declaration: this.rootSymbol.declaration,
-            nodes: this.relationTree?.totalNodes ?? 0,
-            depth: this.relationTree?.depth ?? this.relationDepth,
-            mode: this.relationTree?.mode ?? this.relationMode,
+            name: this.tab.root.name,
+            definition: this.tab.root.definition,
+            declaration: this.tab.root.declaration,
+            nodes: this.tab.tree?.totalNodes ?? 0,
+            depth: this.tab.tree?.depth ?? this.tab.depth,
+            mode: this.tab.tree?.mode ?? this.tab.mode,
           }
         : undefined,
     };
   }
 
   private onEditorMoved(): void {
+    if (!this.panes.context && !this.panes.relation) { return; }
     if (!this.followCursor || this.trackingMode === 'off' || Date.now() < this.suppressFollowUntil) {
       return;
     }
-    if (this.contextLocked && this.relationLocked) {
+    if (this.contextLocked && this.tab.locked) {
       return;
     }
     if (!this.viewVisible) {
@@ -615,7 +810,10 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     }, delay);
   }
 
-  private async runAnalysis(manual: boolean): Promise<void> {
+  private async runAnalysis(manual: boolean, scope: 'all' | 'missing' = 'all'): Promise<void> {
+    const needContext = this.panes.context && (!this.contextState || (scope === 'all' && !this.contextLocked));
+    const needRelation = this.panes.relation && (!this.tab.tree || (scope === 'all' && !this.tab.locked));
+    if (!needContext && !needRelation) { return; }
     const editor = this.activeEditor();
     if (!editor || !this.isSupportedDocument(editor.document)) {
       return;
@@ -634,7 +832,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       followCursor: this.followCursor,
       trackingMode: this.trackingMode,
       autoReveal: this.autoReveal,
-      status: this.contextState || this.relationTree ? 'ready' : 'loading',
+      status: this.contextState || this.tab.tree ? 'ready' : 'loading',
       updatedAt: Date.now(),
     };
     this.postState();
@@ -655,17 +853,15 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         return;
       }
 
-      const sameRoot = this.rootSymbol?.key === root.key;
+      const sameRoot = this.tab.root?.key === root.key;
       const available = availableModesFor(root);
-      const mode = sameRoot && available.some((entry) => entry.value === this.relationMode)
-        ? this.relationMode
+      const mode = sameRoot && available.some((entry) => entry.value === this.tab.mode)
+        ? this.tab.mode
         : defaultModeFor(root);
-      const depth = this.relationDepth;
-      const needContext = manual || !this.contextLocked || !this.contextState;
-      const needRelation = manual || !this.relationLocked || !this.relationTree;
+      const depth = this.tab.depth;
 
       let context = this.contextState?.context;
-      let tree = this.relationTree;
+      let tree = this.tab.tree;
       if (needContext) {
         context = await this.service.getContext(
           root,
@@ -686,10 +882,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         return;
       }
 
-      this.rootSymbol = root;
-      this.matches = resolution.matches;
-      this.matchSymbols = resolution.matchSymbols;
-      if (needContext && context) {
+      if (needContext && this.panes.context && context) {
         this.contextState = {
           context,
           symbol: root,
@@ -700,16 +893,18 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         };
         this.resetContextHistory();
       }
-      if (needRelation && tree) {
-        this.relationTree = tree;
-        this.relationMode = mode;
-        this.relationDepth = depth;
-        this.syncActiveTab();
+      if (needRelation && this.panes.relation && tree) {
+        this.tab.root = root;
+        this.tab.tree = tree;
+        this.tab.dirty = false;
+        this.tab.mode = mode;
+        this.tab.depth = depth;
         this.resetRelationHistory();
       }
       this.lastAnalysisKey = key;
       this.state = {
         revision,
+        panes: this.panes,
         status: 'ready',
         loading: false,
         followCursor: this.followCursor,
@@ -725,11 +920,12 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     }
   }
 
-  private async rebuildRelation(pushHistory = false): Promise<void> {
-    if (!this.rootSymbol) {
+  private async rebuildRelation(pushHistory = false, mode = this.tab.mode, depth = this.tab.depth): Promise<void> {
+    if (!this.tab.root) {
       return;
     }
-    const revision = ++this.analysisRevision;
+    this.cancelPendingAnalysis();
+    const revision = this.analysisRevision;
     const stale = () => revision !== this.analysisRevision;
     this.state = {
       ...this.state,
@@ -741,16 +937,17 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     this.postState();
     try {
       const tree = await this.builder.build(
-        this.rootSymbol,
-        this.relationMode,
-        this.relationDepth,
+        this.tab.root,
+        mode,
+        depth,
         stale,
       );
       if (stale()) {
         return;
       }
-      this.relationTree = tree;
-      this.syncActiveTab();
+      this.tab.tree = tree;
+      this.tab.mode = mode;
+      this.tab.depth = depth;
       if (pushHistory) {
         this.pushRelationHistory();
       }
@@ -831,8 +1028,16 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   private async activateSymbol(
     symbol: HostSymbol,
     mode: RelationMode,
+    matches: ContextMatchView[] = [{ index: 0, label: symbol.name, kindLabel: symbol.kindLabel, detail: symbol.detail }],
+    matchSymbols = [symbol],
+    activeMatch = 0,
   ): Promise<void> {
-    const revision = ++this.analysisRevision;
+    if (this.tab.locked && this.tab.root?.key !== symbol.key) {
+      this.showTransientError('当前 Relation 已锁定，请解锁或新建视图后再切换符号。');
+      return;
+    }
+    this.cancelPendingAnalysis();
+    const revision = this.analysisRevision;
     const stale = () => revision !== this.analysisRevision;
     await this.service.decorateDeclaration(symbol, stale).catch(() => undefined);
     await this.service.findDeclarationFromReferences(symbol, stale).catch(() => undefined);
@@ -840,52 +1045,65 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     const effectiveMode = available.some((entry) => entry.value === mode)
       ? mode
       : available[0].value;
-    const context = await this.service.getContext(
+    const context = !this.panes.context || this.contextLocked ? undefined : await this.service.getContext(
       symbol,
       'definition',
-      [symbol],
-      [{ index: 0, label: symbol.name, kindLabel: symbol.kindLabel, detail: symbol.detail }],
-      0,
+      matchSymbols,
+      matches,
+      activeMatch,
       stale,
     );
-    const tree = await this.builder.build(symbol, effectiveMode, this.relationDepth, stale);
     if (stale()) {
       return;
     }
-    this.rootSymbol = symbol;
-    this.matches = [{
-      index: 0,
-      label: symbol.name,
-      kindLabel: symbol.kindLabel,
-      detail: symbol.detail,
-    }];
-    this.matchSymbols = [symbol];
-    this.contextState = {
-      context,
-      symbol,
-      view: 'definition',
-      matches: this.matches,
-      matchSymbols: this.matchSymbols,
-      activeMatch: 0,
-    };
-    this.relationTree = tree;
-    this.relationMode = effectiveMode;
-    this.syncActiveTab();
-    this.resetContextHistory();
+    const tree = await this.builder.build(symbol, effectiveMode, this.tab.depth, stale);
+    if (stale()) {
+      return;
+    }
+    this.tab.root = symbol;
+    if (context) {
+      this.contextState = { context, symbol, view: 'definition', matches, matchSymbols, activeMatch };
+      this.resetContextHistory();
+    }
+    this.tab.tree = tree;
+    this.tab.mode = effectiveMode;
     this.resetRelationHistory();
-    this.state = {
-      ...this.state,
-      status: 'ready',
-      loading: false,
-      ...this.panelStateFields(),
-      updatedAt: Date.now(),
-    };
-    this.updateStatusBar();
-    this.postState();
+    this.publishSnapshot();
   }
 
-  private async onWebviewMessage(message: WebviewMessage): Promise<void> {
+  async onWebviewMessage(message: WebviewMessage & { fromTab?: string }): Promise<void> {
+    if (message.type === 'setPaneVisible') {
+      this.setPaneVisible(message.pane, message.visible);
+      return;
+    }
+    // The lock and refresh buttons also work on inactive tiles, without selecting them.
+    if (message.type === 'refresh' && message.pane === 'relation') {
+      const target = this.relationTabs.find(tab => tab.id === message.fromTab);
+      if (target) { await this.refreshRelation(target, true); }
+      return;
+    }
+    if (message.type === 'toggleLock' && message.pane === 'relation') {
+      await this.toggleLock('relation', message.fromTab);
+      return;
+    }
+    // Node ids are only unique inside a tree. Reject delayed actions after a tab change.
+    if (message.fromTab && message.fromTab !== this.tab.id &&
+        !['selectRelationTab', 'closeRelationTab', 'maximize', 'dock', 'detach', 'ready', 'rebuildIndex'].includes(message.type)) {
+      return;
+    }
     switch (message.type) {
+      case 'arrange':
+        this.arrange(message.arrangement);
+        break;
+      case 'maximize':
+        await this.toggleMaximize(message.tabId);
+        break;
+      case 'detach':
+        await this.detach(message.pane);
+        break;
+      case 'dock':
+        await this.dock();
+        break;
       case 'ready':
         this.webviewReady = true;
         this.postState();
@@ -907,8 +1125,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         await this.setRelationMode(message.mode);
         break;
       case 'setDepth':
-        this.relationDepth = clampDepth(message.depth);
-        await this.rebuildRelation(true);
+        await this.rebuildRelation(true, this.tab.mode, clampDepth(message.depth));
         break;
       case 'selectMatch':
         await this.selectMatch(message.index);
@@ -950,6 +1167,8 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         vscode.window.setStatusBarMessage('Source Insight: 已复制', 1600);
         break;
       case 'setLayout':
+        this.tab.layout = message.layout;
+        this.updatePanels();
         break;
       case 'newRelationTab':
         await this.newRelationTab();
@@ -966,7 +1185,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private async openNode(nodeId: string, siteIndex?: number): Promise<void> {
-    const node = this.relationTree?.nodeMap.get(nodeId);
+    const node = this.tab.tree?.nodeMap.get(nodeId);
     if (!node) {
       return;
     }
@@ -979,14 +1198,14 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     view?: ContextViewKind,
     siteIndex?: number,
   ): Promise<void> {
-    if (this.contextLocked) {
+    if (!this.panes.context || this.contextLocked) {
       return;
     }
-    const node = this.relationTree?.nodeMap.get(nodeId);
+    const node = this.tab.tree?.nodeMap.get(nodeId);
     if (!node) {
       return;
     }
-    const root = this.relationTree?.root.symbol;
+    const root = this.tab.tree?.root.symbol;
     const site = node.sites[siteIndex ?? 0] ?? node.sites[0];
     if (site && root) {
       const owner = node.symbol ?? root;
@@ -1032,7 +1251,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     action: NodeAction,
     levels: number | undefined,
   ): Promise<void> {
-    const node = this.relationTree?.nodeMap.get(nodeId);
+    const node = this.tab.tree?.nodeMap.get(nodeId);
     if (!node) {
       return;
     }
@@ -1053,6 +1272,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       return;
     }
     if (action === 'revealInContext') {
+      this.setPaneVisible('context', true);
       await this.previewNode(nodeId);
       return;
     }
@@ -1077,13 +1297,13 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private async expandNode(nodeId: string, levels: number): Promise<void> {
-    if (!this.relationTree) {
+    if (!this.tab.tree) {
       return;
     }
     const revision = ++this.analysisRevision;
     const stale = () => revision !== this.analysisRevision;
     const tree = await this.builder.expandNode(
-      this.relationTree,
+      this.tab.tree,
       nodeId,
       Math.max(1, Math.min(3, Math.round(levels))),
       stale,
@@ -1091,8 +1311,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     if (stale()) {
       return;
     }
-    this.relationTree = tree;
-    this.syncActiveTab();
+    this.tab.tree = tree;
     this.state = {
       ...this.state,
       revision,
@@ -1106,54 +1325,20 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private async selectMatch(index: number): Promise<void> {
-    const symbol = this.matchSymbols[index];
-    if (!symbol || !this.rootSymbol) {
+    const current = this.contextState;
+    const symbol = current?.matchSymbols[index];
+    if (!symbol || !current || this.contextLocked) {
       return;
     }
-    const revision = ++this.analysisRevision;
-    const stale = () => revision !== this.analysisRevision;
-    await this.service.decorateDeclaration(symbol, stale).catch(() => undefined);
-    await this.service.findDeclarationFromReferences(symbol, stale).catch(() => undefined);
+    if (!this.panes.relation || this.tab.locked) {
+      await this.rebuildContext(symbol, 'definition', current.matches, current.matchSymbols, index);
+      return;
+    }
     const available = availableModesFor(symbol);
-    const mode = available.some((entry) => entry.value === this.relationMode)
-      ? this.relationMode
+    const mode = available.some((entry) => entry.value === this.tab.mode)
+      ? this.tab.mode
       : defaultModeFor(symbol);
-    const context = await this.service.getContext(
-      symbol,
-      'definition',
-      this.matchSymbols,
-      this.matches,
-      index,
-      stale,
-    );
-    const tree = await this.builder.build(symbol, mode, this.relationDepth, stale);
-    if (stale()) {
-      return;
-    }
-    this.rootSymbol = symbol;
-    this.contextState = {
-      context,
-      symbol,
-      view: 'definition',
-      matches: this.matches,
-      matchSymbols: this.matchSymbols,
-      activeMatch: index,
-    };
-    this.relationTree = tree;
-    this.relationMode = mode;
-    this.syncActiveTab();
-    this.resetContextHistory();
-    this.resetRelationHistory();
-    this.state = {
-      ...this.state,
-      revision,
-      status: 'ready',
-      loading: false,
-      ...this.panelStateFields(),
-      updatedAt: Date.now(),
-    };
-    this.updateStatusBar();
-    this.postState();
+    await this.activateSymbol(symbol, mode, current.matches, current.matchSymbols, index);
   }
 
   private async setContextView(view: ContextViewKind): Promise<void> {
@@ -1214,33 +1399,24 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private async navigateRelationHistory(direction: 'back' | 'forward'): Promise<void> {
-    const next = this.relationHistoryIndex + (direction === 'back' ? -1 : 1);
-    const entry = this.relationHistory[next];
+    const next = this.tab.historyIndex + (direction === 'back' ? -1 : 1);
+    const entry = this.tab.history[next];
     if (!entry) {
       return;
     }
-    this.relationHistoryIndex = next;
-    this.rootSymbol = entry.root;
-    this.relationMode = entry.mode;
-    this.relationDepth = entry.depth;
-    const revision = ++this.analysisRevision;
+    this.cancelPendingAnalysis();
+    const revision = this.analysisRevision;
     const stale = () => revision !== this.analysisRevision;
     const tree = await this.builder.build(entry.root, entry.mode, entry.depth, stale);
     if (stale()) {
       return;
     }
-    this.relationTree = tree;
-    this.syncActiveTab();
-    this.state = {
-      ...this.state,
-      revision,
-      status: 'ready',
-      loading: false,
-      ...this.panelStateFields(),
-      updatedAt: Date.now(),
-    };
-    this.updateStatusBar();
-    this.postState();
+    this.tab.historyIndex = next;
+    this.tab.root = entry.root;
+    this.tab.mode = entry.mode;
+    this.tab.depth = entry.depth;
+    this.tab.tree = tree;
+    this.publishSnapshot();
   }
 
   private pushContextHistory(symbol: HostSymbol, view: ContextViewKind): void {
@@ -1260,32 +1436,32 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     this.contextHistoryIndex = 0;
   }
 
-  private pushRelationHistory(): void {
-    if (!this.rootSymbol) {
+  private pushRelationHistory(tab = this.tab): void {
+    if (!tab.root) {
       return;
     }
-    this.relationHistory = this.relationHistory.slice(0, this.relationHistoryIndex + 1);
-    this.relationHistory.push({
-      root: this.rootSymbol,
-      mode: this.relationMode,
-      depth: this.relationDepth,
+    tab.history = tab.history.slice(0, tab.historyIndex + 1);
+    tab.history.push({
+      root: tab.root,
+      mode: tab.mode,
+      depth: tab.depth,
     });
-    if (this.relationHistory.length > 30) {
-      this.relationHistory.shift();
+    if (tab.history.length > 30) {
+      tab.history.shift();
     }
-    this.relationHistoryIndex = this.relationHistory.length - 1;
+    tab.historyIndex = tab.history.length - 1;
   }
 
   private resetRelationHistory(): void {
-    if (!this.rootSymbol) {
+    if (!this.tab.root) {
       return;
     }
-    this.relationHistory = [{
-      root: this.rootSymbol,
-      mode: this.relationMode,
-      depth: this.relationDepth,
+    this.tab.history = [{
+      root: this.tab.root,
+      mode: this.tab.mode,
+      depth: this.tab.depth,
     }];
-    this.relationHistoryIndex = 0;
+    this.tab.historyIndex = 0;
   }
 
   private async openLocation(location: SourceLocation): Promise<void> {
@@ -1302,6 +1478,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       const editor = await vscode.window.showTextDocument(document, {
         preview: false,
         preserveFocus: false,
+        viewColumn: this.lastEditor?.viewColumn,
         selection: range,
       });
       editor.selection = new vscode.Selection(range.start, range.end);
@@ -1313,52 +1490,27 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     }
   }
 
-  private panelStateFields(): Pick<PanelState, 'context' | 'relation'> {
+  private panelStateFields(): Pick<PanelState, 'context' | 'relation' | 'arrangement' | 'maximized' | 'otherRelations'> {
     return {
       context: this.contextState ? this.toContextView(this.contextState) : undefined,
-      relation: this.relationTree ? this.toRelationView(this.relationTree) : undefined,
+      relation: this.tab.tree ? this.toRelationView(this.tab.tree) : undefined,
+      arrangement: this.arrangement,
+      maximized: this.maximized,
+      otherRelations: this.arrangement !== 'single' && !this.maximized
+        ? this.relationTabs.flatMap(tab => tab !== this.tab && tab.tree ? [this.toRelationView(tab.tree, tab)] : [])
+        : undefined,
     };
   }
 
-  private syncActiveTab(): void {
-    const tab = this.relationTabs.find((entry) => entry.id === this.activeTabId);
-    if (!tab) {
-      return;
-    }
-    tab.mode = this.relationMode;
-    tab.depth = this.relationDepth;
-    tab.tree = this.relationTree;
-  }
-
   private relationTabsView(): RelationTabView[] {
-    const labels = this.relationTabs.map((tab) => {
-      const tree = tab.tree;
-      if (tree && this.rootSymbol && tree.root.name !== this.rootSymbol.name) {
-        return tree.root.name;
-      }
-      const symbol = tree?.root.symbol ?? this.rootSymbol;
-      const options = symbol ? availableModesFor(symbol) : [];
-      return options.find((entry) => entry.value === tab.mode)?.label
-        ?? tab.mode;
-    });
-    const counts = new Map<string, number>();
-    for (const label of labels) {
-      counts.set(label, (counts.get(label) ?? 0) + 1);
-    }
-    const seen = new Map<string, number>();
     return this.relationTabs.map((tab, index) => {
-      const base = labels[index];
-      const total = counts.get(base) ?? 1;
-      let label = base;
-      if (total > 1) {
-        const ordinal = (seen.get(base) ?? 0) + 1;
-        seen.set(base, ordinal);
-        label = `${base} ${ordinal}`;
-      }
+      const options = tab.root ? availableModesFor(tab.root) : [];
+      const mode = options.find(entry => entry.value === tab.mode)?.label ?? tab.mode;
       return {
         id: tab.id,
-        label,
-        active: tab.id === this.activeTabId,
+        label: `${index + 1} · ${tab.root?.name ?? '未选择'} · ${mode}`,
+        active: tab === this.tab,
+        locked: tab.locked,
       };
     });
   }
@@ -1399,13 +1551,15 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     };
   }
 
-  private toRelationView(tree: HostRelationTree): RelationView {
-    const relationRoot = tree.root.symbol ?? this.rootSymbol;
+  private toRelationView(tree: HostRelationTree, tab = this.tab): RelationView {
+    const relationRoot = tree.root.symbol ?? tab.root;
     const available = relationRoot
       ? availableModesFor(relationRoot)
       : [{ value: tree.mode, label: '引用' }];
     const config = readConfig();
     return {
+      layout: tab.layout,
+      rootKey: relationRoot?.key ?? tree.root.name,
       root: this.toNodeView(tree.root),
       declaration: tree.declaration ? this.toNodeView(tree.declaration) : undefined,
       left: tree.left.map((node) => this.toNodeView(node)),
@@ -1421,10 +1575,10 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       counts: tree.counts,
       totalNodes: tree.totalNodes,
       warnings: tree.warnings,
-      locked: this.relationLocked,
-      canGoBack: this.relationHistoryIndex > 0,
-      canGoForward: this.relationHistoryIndex >= 0 &&
-        this.relationHistoryIndex < this.relationHistory.length - 1,
+      locked: tab.locked,
+      refreshing: Boolean(tab.refreshToken),
+      canGoBack: tab.historyIndex > 0,
+      canGoForward: tab.historyIndex >= 0 && tab.historyIndex < tab.history.length - 1,
       showLocations: config.showLocations,
       graph: {
         lineStyle: config.relationLineStyle,
@@ -1433,7 +1587,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         shadow: config.relationNodeShadow,
       },
       tabs: this.relationTabsView(),
-      activeTabId: this.activeTabId,
+      activeTabId: tab.id,
     };
   }
 
@@ -1470,7 +1624,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     if (error instanceof NoSymbolError || error instanceof NoDefinitionError) {
       this.state.loading = false;
       if (manual) {
-        if (!this.contextState && !this.relationTree) {
+        if (!this.contextState && !this.tab.tree) {
           this.state = {
             ...this.emptyState(),
             revision,
@@ -1493,8 +1647,8 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       ...this.state,
       revision,
       loading: false,
-      status: this.contextState || this.relationTree ? this.state.status : 'error',
-      error: this.contextState || this.relationTree ? undefined : message,
+      status: this.contextState || this.tab.tree ? this.state.status : 'error',
+      error: this.contextState || this.tab.tree ? undefined : message,
       updatedAt: Date.now(),
     };
     this.updateStatusBar();
@@ -1502,14 +1656,16 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   }
 
   private postState(): void {
-    if (!this.view || !this.webviewReady) {
-      return;
-    }
+    this.scheduleRelationRefresh();
+    this.state.indexStatus = this.projectIndex.indexStatus;
     this.state.revision = this.analysisRevision;
     this.state.followCursor = this.followCursor;
     this.state.trackingMode = this.trackingMode;
     this.state.autoReveal = this.autoReveal;
-    void this.view.webview.postMessage({ type: 'state', state: this.state });
+    this.windows.showState(this.state);
+    if (this.view && this.webviewReady) {
+      void this.view.webview.postMessage({ type: 'state', state: this.state, display: this.windows.dockLayout });
+    }
   }
 
   private flushPendingFocus(): void {
@@ -1535,18 +1691,18 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       this.statusContext.tooltip = 'Source Insight Context 窗口';
     }
 
-    if (this.relationTree) {
-      const root = this.relationTree.root;
-      const counts = this.relationTree.counts;
-      const detail = this.relationMode === 'callees'
+    if (this.tab.tree) {
+      const root = this.tab.tree.root;
+      const counts = this.tab.tree.counts;
+      const detail = this.tab.mode === 'callees'
         ? `${counts.callees} 被调用`
-        : this.relationMode === 'both'
+        : this.tab.mode === 'both'
           ? `${counts.callers} 调用者 / ${counts.callees} 被调用`
-          : this.relationMode === 'contains'
+          : this.tab.mode === 'contains'
             ? `${counts.members} 成员`
             : `${counts.callers || counts.references} 关系`;
-      this.statusRelation.text = `${this.relationLocked ? '$(lock) ' : ''}$(references) ${detail}`;
-      this.statusRelation.tooltip = `${root.name} · ${this.relationDepth} 层 · ${detail}`;
+      this.statusRelation.text = `${this.tab.locked ? '$(lock) ' : ''}$(references) ${detail}`;
+      this.statusRelation.tooltip = `${root.name} · ${this.tab.depth} 层 · ${detail}`;
     } else {
       this.statusRelation.text = '$(references) Relation';
       this.statusRelation.tooltip = 'Source Insight Relation 窗口';
@@ -1596,7 +1752,10 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   private emptyState(): PanelState {
     return {
       revision: this.analysisRevision,
+      panes: this.panes,
       status: 'empty',
+      arrangement: this.arrangement,
+      maximized: this.maximized,
       loading: false,
       followCursor: this.followCursor,
       trackingMode: this.trackingMode,
@@ -1607,6 +1766,8 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
 
   dispose(): void {
     this.analysisRevision += 1;
+    clearTimeout(this.refreshTimer);
+    this.relationTabs.length = 0;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
