@@ -1,6 +1,6 @@
 # Source Insight Context & Relation
 
-**本地增强版 2.1.1-PR.2**，`-PR.` 前是上游基线，后面是本地修订号。扩展显示名、安装清单和 VSIX 文件名使用同一个版本号。沿用原扩展 ID，安装官方版本会覆盖本地改动。
+**本地增强版 2.1.1-PR.3**，`-PR.` 前是上游基线，后面是本地修订号。扩展显示名、安装清单和 VSIX 文件名使用同一个版本号。沿用原扩展 ID，安装官方版本会覆盖本地改动。
 
 这是 SemVer 预发布版本，排序低于同一基线的正式版。首次从正式版或旧版切换时，建议先卸载旧版再安装本地 VSIX。
 
@@ -100,7 +100,7 @@ Source Insight 顶栏的实心数据库图标同时显示覆盖率。点击图�
 ## 安装
 
 ```powershell
-cursor --install-extension .\dist-vsix\source-insight-context-relation-2.1.1-PR.2.vsix
+cursor --install-extension .\dist-vsix\source-insight-context-relation-2.1.1-PR.3.vsix
 ```
 
 安装后重新加载 Cursor 或 VS Code：
@@ -204,7 +204,7 @@ npm run test:cpp           # 本机 ms-vscode.cpptools 真实 C 工程 + 截图
 npm run package
 ```
 
-产物：`dist-vsix/source-insight-context-relation-2.1.1-PR.2.vsix`。
+产物：`dist-vsix/source-insight-context-relation-2.1.1-PR.3.vsix`。
 
 发布下一次本地修订前运行 `npm run version:local`，只递增 `-PR.` 后的序号。实际合入新版上游后才运行 `npm run version:local -- 2.1.2`，更换基线并从 `-PR.1` 开始。脚本同步更新显示名、安装清单、锁文件和文档。重复执行 `npm run package` 不会改版本。
 
