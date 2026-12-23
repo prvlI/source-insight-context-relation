@@ -1132,6 +1132,14 @@ export class SymbolService {
         }),
       ]);
       assertActive(isStale);
+      // Language servers may return files outside the built-in index. Filter before
+      // choosing a definition or limiting the number of references, not after rendering.
+      if (this.projectIndex && command !== PROVIDER_DOCUMENT_SYMBOLS && Array.isArray(value)) {
+        return value.filter(item => {
+          const uri = item?.targetUri ?? item?.uri ?? item?.location?.uri;
+          return !uri || !this.projectIndex!.isExcluded(uri);
+        }) as T;
+      }
       return value;
     } catch (error) {
       if (error instanceof AnalysisCancelledError) {

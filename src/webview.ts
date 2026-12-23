@@ -79,11 +79,10 @@ export function getWebviewHtml(
           </span>
           <span id="index-percent" aria-hidden="true">0%</span>
         </button>
-        <button class="tool-button icon-only" id="settings-button" type="button" title="打开 Source Insight 设置">
+        <button class="tool-button icon-only" id="settings-button" type="button" title="打开 Source Insight 设置" aria-label="打开 Source Insight 设置">
           <span class="tool-icon" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.2">
-              <circle cx="8" cy="8" r="2.2"/>
-              <path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M3.5 12.5l1.1-1.1M11.4 4.6l1.1-1.1"/>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" fill-rule="evenodd">
+              <path d="M10 1H14L14.5 4L16 4.6L18.4 2.8L21.2 5.6L19.4 8L20 9.5L23 10V14L20 14.5L19.4 16L21.2 18.4L18.4 21.2L16 19.4L14.5 20L14 23H10L9.5 20L8 19.4L5.6 21.2L2.8 18.4L4.6 16L4 14.5L1 14V10L4 9.5L4.6 8L2.8 5.6L5.6 2.8L8 4.6L9.5 4ZM12 7.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 1 0 0-9Z"/>
             </svg>
           </span>
         </button>

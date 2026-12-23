@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { SourceInsightController } from './controller';
 import { registerBookmarks } from './bookmarks';
 import { registerHighlights } from './highlights';
+import { selectExcludedDirectory } from './indexSettings';
 
 const VIEW_ID = 'sourceInsight.contextRelation';
 
@@ -58,6 +59,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   register('sourceInsight.closeContext', () => controller.setPaneVisible('context', false));
   register('sourceInsight.closeRelation', () => controller.setPaneVisible('relation', false));
+  register('sourceInsight.excludeDirectory', uri => selectExcludedDirectory(uri instanceof vscode.Uri ? uri : undefined));
   register('sourceInsight.openSettings', async () => {
     await vscode.commands.executeCommand(
       'workbench.action.openSettings',

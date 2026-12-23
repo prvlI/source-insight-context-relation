@@ -1,5 +1,11 @@
 # Changelog
 
+## 未发布
+
+- 面板和浮窗的齿轮直接打开原设置页，在页面底部新增 `sourceInsight.indexExclude` 排除规则。命令面板也可直接选择排除目录。
+- 排除规则递归作用于工程索引、覆盖率和关系查询。修改规则后自动更新，打开或保存排除文件不会将其重新加入索引。
+- 保留 `.git` 等原有默认排除目录，新增 `.codegraph`、`.cursor`、`.vscode`、`AUTOPACK`、`CHECK`、`UNPACK_TPK_NLD`。
+
 ## 2.1.1-PR.2
 
 基于上游 `2.1.1` 的增强版本：

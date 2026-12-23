@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import './bookmarks.test';
 import { IndexCoverage } from '../src/indexCoverage';
+import { compileExclusions, directoryRule } from '../src/indexExclude';
 import {
   chooseBestDefinition,
   classifyReference,
@@ -52,6 +53,36 @@ test('local version increments the PR suffix and restarts it on an upstream chan
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('built-in directory exclusions are recursive and match whole directory names', () => {
+  const excluded = compileExclusions([]);
+  for (const dir of ['.codegraph', '.cursor', '.git', '.vscode', 'AUTOPACK', 'CHECK', 'UNPACK_TPK_NLD']) {
+    assert.ok(excluded(`${dir}/a.c`), dir);
+    assert.ok(excluded(`module/${dir}/nested/a.h`), dir);
+    assert.ok(!excluded(`module/${dir}_extra/a.c`), dir);
+  }
+  assert.ok(!excluded('src/CHECK.c'));
+});
+
+test('index rules exclude nested directories, but not similarly named files or folders', () => {
+  const excluded = compileExclusions(['**/test/**', 'sdk/vendor/**', '**/*_generated.c', 'lib/old', ' ']);
+  for (const file of ['test/a.c', 'module/test/sub/b.h', 'sdk/vendor/v1/a.c', 'pkg/build/f.c',
+    'lib/old/sub/f.h', 'nested/.hidden/data_generated.c', 'x_generated.c', 'out/test.h']) {
+    assert.ok(excluded(file), file);
+  }
+  for (const file of ['tests/a.c', 'my_test/a.c', 'src/test_main.c', 'a/sdk/vendor/v.c', 'lib/older/f.h']) {
+    assert.ok(!excluded(file), file);
+  }
+});
+
+test('folder picker creates a literal workspace-relative pattern on Windows', () => {
+  const rule = directoryRule('sdk\\vendor [1]\\src');
+  const excluded = compileExclusions([rule], true);
+  assert.ok(excluded('SDK/vendor [1]/src/sub/file.c'));
+  assert.ok(!excluded('sdk/vendor 1/src/file.c'));
+  assert.ok(!excluded('other/sdk/vendor [1]/src/sub/file.c'));
+  assert.ok(!compileExclusions(['test/**'], false)('Test/a.c'));
 });
 
 test('index coverage tracks stale, skipped, failed and removed files without double counting', () => {

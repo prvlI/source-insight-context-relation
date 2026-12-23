@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { IndexCoverage, type IndexPhase, type IndexStatus } from './indexCoverage';
-import { EXCLUDE_GLOB, SOURCE_GLOB, inIndexScope, watchGitHead } from './indexWatch';
+import { EXCLUDE_GLOB } from './indexExclude';
+import { IndexScope, SOURCE_GLOB, watchGitHead } from './indexWatch';
 import {
   classifyCUse,
   classifyVariableUse,
@@ -120,6 +121,7 @@ export class ProjectIndex implements vscode.Disposable {
   private disposed = false;
   private readonly watchers: vscode.Disposable[] = [];
   private readonly coverage = new IndexCoverage();
+  private readonly scope = new IndexScope();
   private readonly progress = new vscode.EventEmitter<IndexStatus>();
   private readonly updated = new vscode.EventEmitter<void>();
   readonly onProgress = this.progress.event;
@@ -144,9 +146,14 @@ export class ProjectIndex implements vscode.Disposable {
       watcher.onDidCreate(uri => this.queue(uri)),
       watcher.onDidDelete(uri => this.queue(uri)),
       watchGitHead(rescan, log),
-      vscode.workspace.onDidChangeWorkspaceFolders(rescan),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        this.scope.reset();
+        rescan();
+      }),
       vscode.workspace.onDidChangeConfiguration(event => {
-        if (event.affectsConfiguration('sourceInsight.enableProjectIndex') ||
+        const rulesChanged = event.affectsConfiguration('sourceInsight.indexExclude');
+        if (rulesChanged) { this.scope.reset(); }
+        if (rulesChanged || event.affectsConfiguration('sourceInsight.enableProjectIndex') ||
             event.affectsConfiguration('sourceInsight.maxIndexFileSize')) {
           this.requestScan(true);
         }
@@ -162,7 +169,7 @@ export class ProjectIndex implements vscode.Disposable {
       }),
       vscode.workspace.onDidSaveTextDocument((document) => {
         if (!this.isSupportedDocument(document)) { return; }
-        if (this.enabled && inIndexScope(document.uri)) {
+        if (this.enabled && vscode.workspace.getWorkspaceFolder(document.uri)) {
           this.queue(document.uri);
         } else if (this.ready) {
           void this.loadDocument(document);
@@ -170,7 +177,7 @@ export class ProjectIndex implements vscode.Disposable {
       }),
       vscode.workspace.onDidOpenTextDocument((document) => {
         if (this.ready && this.isSupportedDocument(document) && !this.models.has(document.uri.toString())) {
-          if (this.enabled && inIndexScope(document.uri)) {
+          if (this.enabled && vscode.workspace.getWorkspaceFolder(document.uri)) {
             if (!this.coverage.has(document.uri.toString())) { this.queue(document.uri); }
           } else { void this.loadDocument(document); }
         }
@@ -214,6 +221,10 @@ export class ProjectIndex implements vscode.Disposable {
     return this.ready;
   }
 
+  isExcluded(uri: vscode.Uri): boolean {
+    return this.scope.excluded(uri);
+  }
+
   private report(phase?: IndexPhase, throttle = false, error?: string): void {
     if (this.disposed) { return; }
     const now = Date.now();
@@ -225,7 +236,8 @@ export class ProjectIndex implements vscode.Disposable {
 
   private queue(uri: vscode.Uri, delay = 350): void {
     if (this.disposed || (!this.ready && !this.indexPromise) || !isIndexablePath(uri.fsPath)
-        || !inIndexScope(uri) || !this.enabled) { return; }
+        || uri.scheme !== 'file' || !vscode.workspace.getWorkspaceFolder(uri)
+        || this.isExcluded(uri) || !this.enabled) { return; }
     const key = uri.toString();
     this.pending.set(key, uri);
     this.coverage.set(key, 'pending');
@@ -288,7 +300,10 @@ export class ProjectIndex implements vscode.Disposable {
       if (full) {
         this.coverage.reset();
         this.report('scanning');
-        files = this.enabled ? await vscode.workspace.findFiles(SOURCE_GLOB, EXCLUDE_GLOB) : [];
+        // Prune built-in directories during discovery, then use the same folder-specific
+        // matcher as file events and provider results before counting or reading any file.
+        files = this.enabled ? (await vscode.workspace.findFiles(SOURCE_GLOB, EXCLUDE_GLOB))
+          .filter(uri => !this.isExcluded(uri)) : [];
         if (this.disposed) { return; }
         this.models.clear();
         this.nameIndex.clear();
@@ -352,7 +367,7 @@ export class ProjectIndex implements vscode.Disposable {
   }
 
   private async loadDocument(document: vscode.TextDocument): Promise<void> {
-    if (!this.isSupportedDocument(document)) {
+    if (!this.isSupportedDocument(document) || this.isExcluded(document.uri)) {
       return;
     }
     const key = document.uri.toString();
@@ -370,10 +385,15 @@ export class ProjectIndex implements vscode.Disposable {
 
   private async ensureModel(uri: vscode.Uri): Promise<CFileModel | undefined> {
     const key = uri.toString();
+    if (this.isExcluded(uri)) {
+      // Explicit queries can inspect this buffer, but must never publish it to other lookups.
+      const open = vscode.workspace.textDocuments.find(doc => doc.uri.toString() === key);
+      return open ? parseSourceFile(key, uri.fsPath, open.getText()) : undefined;
+    }
     const existing = this.models.get(key);
     // Managed files are read only by the queue. Reopening a clean editor here could
     // resurrect pre-checkout text or bypass the size limit for a skipped file.
-    if (this.enabled && inIndexScope(uri)) { return existing?.model; }
+    if (this.enabled && vscode.workspace.getWorkspaceFolder(uri)) { return existing?.model; }
     if (existing) {
       const open = vscode.workspace.textDocuments.find((document) => document.uri.toString() === key);
       if (open && open.version !== existing.version) {

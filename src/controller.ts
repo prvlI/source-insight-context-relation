@@ -207,6 +207,11 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         if (!event.affectsConfiguration('sourceInsight')) {
           return;
         }
+        if (event.affectsConfiguration('sourceInsight.indexExclude')) {
+          // An active index invalidates the graphs once its rescan completes.
+          if (this.projectIndex.isReady()) { this.service.clearCaches(); }
+          else { this.invalidateRelations(); }
+        }
         const configuration = vscode.workspace.getConfiguration('sourceInsight');
         this.followCursor = configuration.get<boolean>('followCursor') ?? true;
         this.autoReveal = configuration.get<boolean>('autoReveal') ?? false;
@@ -1088,7 +1093,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     }
     // Node ids are only unique inside a tree. Reject delayed actions after a tab change.
     if (message.fromTab && message.fromTab !== this.tab.id &&
-        !['selectRelationTab', 'closeRelationTab', 'maximize', 'dock', 'detach', 'ready', 'rebuildIndex'].includes(message.type)) {
+        !['selectRelationTab', 'closeRelationTab', 'maximize', 'dock', 'detach', 'ready', 'rebuildIndex', 'openSettings'].includes(message.type)) {
       return;
     }
     switch (message.type) {

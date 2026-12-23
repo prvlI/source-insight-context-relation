@@ -19,6 +19,30 @@
 > 记住两点就够：**面板已经打开时，光标放到符号上就会自动更新；面板关着时，按 Ctrl+Alt+I 打开一次。**  
 > 自动查询带防抖，不会每动一下光标就立刻重算，避免卡滞。
 
+## 排除目录与文件
+
+1. 点击主面板或浮窗右上角的**齿轮**，直接打开 Source Insight 设置页。
+2. 切换到“工作区”（多根工作区选对应的文件夹），滚动到页面底部的 **Index Exclude（排除目录和文件）**。点击“添加项”，每项填写一条规则。可在同一列表中编辑或删除规则。
+3. 例如，添加 `module/test/**` 排除该目录及其所有子目录，不影响其他位置的 `test`。也可按 `Ctrl+Shift+P` 运行 **Source Insight: 选择排除目录**，选择文件夹后会自动写入工作区规则。
+
+切换到“用户”可设置全局默认值；工作区或文件夹设置的数组会覆盖用户默认数组。
+
+也可以在 `.vscode/settings.json` 中配置：
+
+```json
+{
+  "sourceInsight.indexExclude": [
+    "**/test/**",
+    "sdk/vendor/**",
+    "**/*_generated.c"
+  ]
+}
+```
+
+路径相对于工作区根目录。`**/test/**` 匹配任意层级的 `test` 和全部子目录，包括 `module/test/unit/a.c`，不匹配 `tests/a.c`、`my_test/a.c` 或 `test_main.c`。`sdk/vendor/**` 只排除根目录下的 `sdk/vendor`；`**/*_generated.c` 按文件名排除。Windows 下忽略大小写。
+
+更改规则后，已启动的工程索引会自动重扫。排除的文件不计入覆盖率，也不会作为其他文件的调用者重新出现。主动打开排除文件仍可查看当前符号，不会把文件加入工程索引。未锁定的关系图自动更新，锁定的快照需手动刷新。删除规则后重新纳入扫描，内置排除目录仍然生效。规则只影响本插件，不会修改文件或其他插件的设置。
+
 ## C 符号索引状态
 
 主面板和浮窗顶栏的数据库图标显示内置索引的文件覆盖率。悬停查看已更新 / 总文件数、待更新、跳过和失败数。点击图标或运行 **Source Insight: 重建 C 符号索引**，重新扫描整个工作区。
@@ -29,7 +53,7 @@
 
 默认在打开工程后建立内存索引。`sourceInsight.indexOnStartup` 关闭时，首次查询或手动重建才启动。`sourceInsight.enableProjectIndex` 关闭时不建立工程索引。修改代码（含未保存的编辑器内容）、保存、增删或重命名文件后，会先标为待更新，再批量更新。内置 Git 扩展检测到分支或 HEAD 提交变化时重新扫描。若 Git 扩展关掉、文件事件被 IDE 屏蔽或怀疑有遗漏，请手动重建。
 
-覆盖率 = 已处理的最新文件数 ÷ 工作区扫描到的 `.c/.h/.inc/.s/.asm` 文件数。排除 `node_modules`、`build`、`out`、`dist`、`.git`、`Debug`、`Release` 目录。超出 `sourceInsight.maxIndexFileSize`（默认 2 MiB）或读取失败的文件留在分母内。只打开仓库子目录时，不统计其外的文件。
+覆盖率 = 已处理的最新文件数 ÷ 工作区扫描到的 `.c/.h/.inc/.s/.asm` 文件数。默认递归排除任意层级的 `.codegraph`、`.cursor`、`.git`、`.vscode`、`node_modules`、`build`、`out`、`dist`、`Debug`、`Release`、`AUTOPACK`、`CHECK`、`UNPACK_TPK_NLD` 目录。超出 `sourceInsight.maxIndexFileSize`（默认 2 MiB）或读取失败的文件留在分母内。只打开仓库子目录时，不统计其外的文件。
 
 ---
 

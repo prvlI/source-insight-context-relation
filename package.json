@@ -124,6 +124,11 @@
         "icon": "$(settings-gear)"
       },
       {
+        "command": "sourceInsight.excludeDirectory",
+        "title": "选择排除目录",
+        "category": "Source Insight"
+      },
+      {
         "command": "sourceInsight.toggleContextLock",
         "title": "Source Insight: 锁定 / 解锁 Context 窗口",
         "category": "Source Insight",
@@ -333,11 +338,13 @@
       "title": "Source Insight Context & Relation",
       "properties": {
         "sourceInsight.followCursor": {
+          "order": 1,
           "type": "boolean",
           "default": true,
           "description": "当 Context / Relation 面板可见时，自动跟随编辑器光标。"
         },
         "sourceInsight.trackingMode": {
+          "order": 1,
           "type": "string",
           "enum": [
             "symbol",
@@ -353,11 +360,13 @@
           "description": "自动符号跟踪方式。"
         },
         "sourceInsight.autoReveal": {
+          "order": 1,
           "type": "boolean",
           "default": false,
           "description": "光标变化时自动打开底部面板。关闭时只在面板已经可见或手动打开时更新。"
         },
         "sourceInsight.contextLines": {
+          "order": 1,
           "type": "number",
           "default": 12,
           "minimum": 2,
@@ -365,11 +374,13 @@
           "description": "变量或非函数符号在 Context 窗口中显示的上下文字行数。"
         },
         "sourceInsight.contextLineNumbers": {
+          "order": 1,
           "type": "boolean",
           "default": true,
           "description": "在 Context 代码窗口中显示行号。"
         },
         "sourceInsight.maxContextLines": {
+          "order": 1,
           "type": "number",
           "default": 600,
           "minimum": 40,
@@ -377,6 +388,7 @@
           "description": "Context 窗口最多渲染的行数；超长函数会在定义附近截断。"
         },
         "sourceInsight.maxReferences": {
+          "order": 1,
           "type": "number",
           "default": 300,
           "minimum": 20,
@@ -384,6 +396,7 @@
           "description": "每个符号最多查询的引用/调用点数量。"
         },
         "sourceInsight.maxRelationNodes": {
+          "order": 1,
           "type": "number",
           "default": 500,
           "minimum": 50,
@@ -391,6 +404,7 @@
           "description": "Relation 树最多节点数，避免深层调用图导致卡顿。"
         },
         "sourceInsight.defaultDepth": {
+          "order": 1,
           "type": "number",
           "default": 1,
           "minimum": 1,
@@ -398,11 +412,13 @@
           "description": "新建 Relation 视图时自动展开的调用层级。"
         },
         "sourceInsight.excludeMacros": {
+          "order": 1,
           "type": "boolean",
           "default": false,
           "description": "调用图中排除 C 函数式宏（对应 Source Insight: Exclude C Macros）。"
         },
         "sourceInsight.excludedSymbols": {
+          "order": 1,
           "type": "array",
           "items": {
             "type": "string"
@@ -411,16 +427,19 @@
           "description": "调用图中不展开的函数/符号名列表（对应 Source Insight Call Graph Filter）。"
         },
         "sourceInsight.expandDuplicateBranches": {
+          "order": 1,
           "type": "boolean",
           "default": false,
           "description": "重复出现的分支也自动展开；关闭时重复分支保持折叠。"
         },
         "sourceInsight.showLocations": {
+          "order": 1,
           "type": "boolean",
           "default": false,
           "description": "在关系节点中显示文件名/行号列。默认关闭，只显示函数或变量名称。"
         },
         "sourceInsight.relationLineStyle": {
+          "order": 1,
           "type": "string",
           "enum": [
             "elbow",
@@ -436,6 +455,7 @@
           "description": "Relation 图形连接线样式。"
         },
         "sourceInsight.relationSpacing": {
+          "order": 1,
           "type": "number",
           "default": 40,
           "minimum": 18,
@@ -443,16 +463,19 @@
           "description": "Relation 树节点列间距。"
         },
         "sourceInsight.relationArrows": {
+          "order": 1,
           "type": "boolean",
           "default": true,
           "description": "在关系连线末端显示方向箭头。"
         },
         "sourceInsight.relationNodeShadow": {
+          "order": 1,
           "type": "boolean",
           "default": true,
           "description": "关系节点使用阴影（Source Insight shaded nodes）。"
         },
         "sourceInsight.debounceMs": {
+          "order": 1,
           "type": "number",
           "default": 280,
           "minimum": 80,
@@ -460,6 +483,7 @@
           "description": "光标移动后刷新 Context / Relation 的防抖延迟（毫秒）。"
         },
         "sourceInsight.providerTimeoutMs": {
+          "order": 1,
           "type": "number",
           "default": 15000,
           "minimum": 3000,
@@ -467,25 +491,38 @@
           "description": "等待语言服务器返回定义/引用的超时时间（毫秒）。"
         },
         "sourceInsight.sortReferencesByFile": {
+          "order": 1,
           "type": "boolean",
           "default": true,
           "description": "调用点按文件路径、行号从上到下排序；关闭时保留语言服务器返回顺序。"
         },
         "sourceInsight.enableProjectIndex": {
+          "order": 1,
           "type": "boolean",
           "default": true,
           "description": "启用插件自带的 C/汇编符号索引。关闭后 C 文件只解析当前打开的文件，其余仍回退到语言服务器。"
         },
         "sourceInsight.indexOnStartup": {
+          "order": 1,
           "type": "boolean",
           "default": true,
           "description": "打开工程后在后台建立 .c/.h/.inc/.s/.asm 索引。关闭时在首次查询或手动重建后开始跟踪变化。"
         },
         "sourceInsight.maxIndexFileSize": {
+          "order": 1,
           "type": "number",
           "default": 2097152,
           "minimum": 65536,
           "description": "单个文件超过该字节数时跳过索引，避免超大生成文件拖慢索引。"
+        },
+        "sourceInsight.indexExclude": {
+          "order": 2,
+          "type": "array",
+          "scope": "resource",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "default": [],
+          "markdownDescription": "**排除目录和文件**。每项填写一条相对于工作区根目录的规则，例如 `**/test/**`、`sdk/vendor/**` 或 `**/*_generated.c`。更改后自动更新索引和未锁定的关系图。也可在命令面板运行 `Source Insight: 选择排除目录`。\n\n默认递归排除 `.codegraph`、`.cursor`、`.git`、`.vscode`、`node_modules`、`build`、`out`、`dist`、`Debug`、`Release`、`AUTOPACK`、`CHECK`、`UNPACK_TPK_NLD`，无需重复添加。"
         }
       }
     }
@@ -510,6 +547,7 @@
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.0.0",
     "esbuild": "^0.28.0",
+    "minimatch": "^10.2.6",
     "typescript": "^5.9.0",
     "ws": "^8.22.0"
   }

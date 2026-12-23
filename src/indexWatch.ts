@@ -1,13 +1,25 @@
 import * as vscode from 'vscode';
+import { compileExclusions } from './indexExclude';
 
 export const SOURCE_GLOB = '**/*.{[cC],[hH],[sS],[aA][sS][mM],[iI][nN][cC]}';
-const excluded = ['node_modules', 'build', 'out', 'dist', '.git', 'Debug', 'Release'];
-export const EXCLUDE_GLOB = `{${excluded.map(dir => `**/${dir}/**`).join(',')}}`;
 
-export function inIndexScope(uri: vscode.Uri): boolean {
-  if (uri.scheme !== 'file' || !vscode.workspace.getWorkspaceFolder(uri)) { return false; }
-  const parts = vscode.workspace.asRelativePath(uri, false).split(/[\\/]/);
-  return !parts.slice(0, -1).some(part => excluded.includes(part));
+export class IndexScope {
+  private readonly matchers = new Map<string, ReturnType<typeof compileExclusions>>();
+
+  reset(): void { this.matchers.clear(); }
+
+  excluded(uri: vscode.Uri): boolean {
+    const folder = vscode.workspace.getWorkspaceFolder(uri);
+    if (!folder) { return false; }
+    const key = folder.uri.toString();
+    let match = this.matchers.get(key);
+    if (!match) {
+      const rules = vscode.workspace.getConfiguration('sourceInsight', folder.uri).get<string[]>('indexExclude');
+      match = compileExclusions(Array.isArray(rules) ? rules : []);
+      this.matchers.set(key, match);
+    }
+    return match(vscode.workspace.asRelativePath(uri, false));
+  }
 }
 
 interface Repository {

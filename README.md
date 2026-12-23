@@ -4,6 +4,16 @@
 
 这是 SemVer 预发布版本，排序低于同一基线的正式版。首次从正式版或旧版切换时，建议先卸载旧版再安装本地 VSIX。
 
+## 排除目录
+
+点击 Source Insight 顶栏右侧的**齿轮**直接打开插件设置。切换到“工作区”，滚动到页面底部的 **Index Exclude（排除目录和文件）**，点击“添加项”，每项填写一条规则。
+
+例如，添加 `**/test/**` 排除任意层级的 `test` 及其全部子目录，不影响 `tests`、`my_test`、`test_main.c`。删除规则即可恢复。也可按 `Ctrl+Shift+P` 运行 **Source Insight: 选择排除目录**，直接选择工作区内的子目录。
+
+默认递归排除 `.codegraph`、`.cursor`、`.git`、`.vscode`、`node_modules`、`build`、`out`、`dist`、`Debug`、`Release`、`AUTOPACK`、`CHECK`、`UNPACK_TPK_NLD`。无需在设置中重复添加。
+
+规则更改后会自动重扫已启动的索引，更新覆盖率和未锁定的关系图。详见[排除目录与文件](docs/USER_GUIDE.md#排除目录与文件)。
+
 ## C 符号索引状态
 
 Source Insight 顶栏的实心数据库图标同时显示覆盖率。点击图标可手动重建，悬停查看文件数、待更新数、超限和失败数。
@@ -159,6 +169,7 @@ cursor --install-extension .\dist-vsix\source-insight-context-relation-2.1.1-PR.
 | `sourceInsight.relationArrows` | `true` | 连接线末端显示箭头 |
 | `sourceInsight.relationNodeShadow` | `true` | 节点阴影 |
 | `sourceInsight.sortReferencesByFile` | `true` | 引用按文件/行号排序 |
+| `sourceInsight.indexExclude` | `[]` | 追加排除目录或文件的规则，按工作区根目录匹配 |
 
 ## 命令
 
