@@ -1,8 +1,8 @@
 {
   "name": "source-insight-context-relation",
-  "displayName": "Source Insight Context & Relation（本地增强版 2.1.1-PR.1）",
+  "displayName": "Source Insight Context & Relation（本地增强版 2.1.1-PR.2）",
   "description": "Source Insight 4 style Context and Relation windows for VS Code with call trees, configurable depth, callers/callees, locks, and symbol-only graph nodes.",
-  "version": "2.1.1-PR.1",
+  "version": "2.1.1-PR.2",
   "publisher": "onepiece-tools",
   "license": "MIT",
   "engines": {
