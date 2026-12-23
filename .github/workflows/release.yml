@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+      - 'V*'
+      - '[0-9]*'
   workflow_dispatch:
 
 permissions:
@@ -26,16 +28,34 @@ jobs:
         run: npm ci
 
       - name: Type-check and test
-        run: npm run check
+        run: |
+          npm run check
+          npm test
 
       - name: Package VSIX
-        run: npm run package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-vsix | Out-Null
+          npm run package
 
-      - name: Create GitHub Release
+      - name: Create or Update GitHub Release
         shell: pwsh
         run: |
           $version = node -p "require('./package.json').version"
-          $tag = "v$version"
-          gh release create $tag (Get-ChildItem dist-vsix/*.vsix).FullName --title "Source Insight Context & Relation $tag" --generate-notes
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) {
+            $env:GITHUB_REF_NAME
+          } else {
+            "v$version"
+          }
+          $assets = (Get-ChildItem dist-vsix/*.vsix).FullName
+          if (-not $assets) {
+            throw "No VSIX package found in dist-vsix/"
+          }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $assets --clobber
+          } else {
+            gh release create $tag $assets --title "Source Insight Context & Relation $tag" --generate-notes
+          }
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
