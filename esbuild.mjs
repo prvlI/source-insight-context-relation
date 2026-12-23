@@ -15,8 +15,8 @@ const common = {
 async function buildExtension() {
   const options = {
     ...common,
-    entryPoints: ['src/extension.ts'],
-    outfile: 'dist/extension.js',
+    entryPoints: ['src/extension.ts', 'src/indexWorker.ts'],
+    outdir: 'dist',
     platform: 'node',
     format: 'cjs',
     external: ['vscode'],
@@ -37,8 +37,10 @@ async function buildExtension() {
 async function buildTests() {
   await esbuild.build({
     ...common,
-    entryPoints: ['test/core.test.ts'],
-    outfile: 'dist-test/core.test.cjs',
+    entryPoints: ['test/core.test.ts', 'src/indexWorker.ts'],
+    outbase: '.',
+    entryNames: '[name]',
+    outdir: 'dist-test',
     platform: 'node',
     format: 'cjs',
     minify: false,

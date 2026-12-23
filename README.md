@@ -10,7 +10,7 @@
 
 例如，添加 `**/test/**` 排除任意层级的 `test` 及其全部子目录，不影响 `tests`、`my_test`、`test_main.c`。删除规则即可恢复。也可按 `Ctrl+Shift+P` 运行 **Source Insight: 选择排除目录**，直接选择工作区内的子目录。
 
-默认递归排除 `.codegraph`、`.cursor`、`.git`、`.vscode`、`node_modules`、`build`、`out`、`dist`、`Debug`、`Release`、`AUTOPACK`、`CHECK`、`UNPACK_TPK_NLD`。无需在设置中重复添加。
+默认递归排除 `.codegraph`、`.cursor`、`.git`、`.vscode`、`node_modules`、`build`、`out`、`dist`、`Debug`、`Release`、`AUTOPACK`、`CHECK`、`UNPACK_TPK_NLD`、`font`、`fonts`。还会跳过 `.xml`、常见字体格式和 `lv_font_helvetica_bold_72.c` 等字体源码。字体按路径和文件名识别，自定义命名的字模表可用排除规则补充。
 
 规则更改后会自动重扫已启动的索引，更新覆盖率和未锁定的关系图。详见[排除目录与文件](docs/USER_GUIDE.md#排除目录与文件)。
 
@@ -20,9 +20,18 @@ Source Insight 顶栏的实心数据库图标同时显示覆盖率。点击图�
 
 - 红色：尚未建索引或当前覆盖为零。旋转外圈表示正在扫描或更新。
 - 由下往上填充绿色：例如 50% 时下半绿、上半红。全部扫描文件更新完成后显示绿色 100%。
-- 编辑、保存、增删、改名会自动更新。内置 Git 扩展报告分支或 HEAD 提交变化时重新扫描。未锁定的关系图会跟着更新，锁定视图保留快照。
+- 编辑、保存、增删、改名只更新受影响文件。切换分支时根据 Git 前后提交的差异更新，无法取得差异时重扫。锁定的视图保留快照。
+- 后台线程解析源码、生成单文件索引。重新打开工作区时校验文件内容并复用本地缓存；点击重建会跳过缓存，强制重新解析。
 
 覆盖率只统计工作区扫描范围内的 `.c/.h/.inc/.s/.asm` 文件，不代表整个 Git 仓库的所有文件或每个符号都已正确解析，也不是 clangd 或 CodeGraph 进度。详见[使用说明](docs/USER_GUIDE.md#c-符号索引状态)。
+
+## 大工程性能
+
+- **Context** 可滚动到文件末尾，只渲染可见行和少量缓冲行。关闭文档后释放对应的预览缓存。光标在同一符号内移动不会反复查询；定义在其他文件中改动后，预览会自动更新，锁定时等解锁再更新。
+- **Relation** 先过滤再限量。比如 `sourceInsight.maxReferences` 设为 20，在“调用者”模式下，原型和取址不会挤掉真正的调用。超过 20 个有效调用点时会显示截断提示，恰好 20 个时不会。
+- **多窗口** 按文件和符号变化刷新。独立的 Context 窗口不接收关系树，Relation 窗口不接收源码全文。还原分屏时自动补发缺少的数据。
+
+排查卡顿时，在齿轮设置中打开 **Performance Logging**，从 **输出 → Source Insight** 查看 `[perf]` 日志。详见[缓存与性能日志](docs/USER_GUIDE.md#缓存与性能日志)。
 
 ## 分别打开或关闭 Context 和 Relation
 
@@ -42,7 +51,7 @@ Source Insight 顶栏的实心数据库图标同时显示覆盖率。点击图�
 ### 单独刷新关系图
 
 - 每张图的 **锁** 旁都有 **刷新**。点击后只更新这张图，不切换活动标签，也不改变锁定状态。
-- **未锁定**：保存代码或重建索引后，可见的图分别自动更新。隐藏的图在重新显示时更新。只有活动视图会跟随光标切换符号。
+- **未锁定**：增量更新时只刷新可能受影响的可见关系图。隐藏的图在重新显示时补刷。手动重建会刷新所有未锁定的图。只有活动视图会跟随光标切换符号。
 - **已锁定**：在代码区点击、选中或悬停到新符号，再点目标图的 **刷新**，即可换符号并继续锁定。比如上下两图分别锁住 A、B，悬停到 C 后点击上图的刷新，结果是 C、B。没有有效符号时重查原图。
 - 悬停需等 IDE 触发悬停事件；若已关闭悬停提示，请单击符号或选中名称。移动光标或改变选区会取消之前的悬停目标。
 
@@ -149,13 +158,14 @@ cursor --install-extension .\dist-vsix\source-insight-context-relation-2.1.1-PR.
 | `sourceInsight.enableProjectIndex` | `true` | 启用插件自带的 C/汇编符号索引 |
 | `sourceInsight.indexOnStartup` | `true` | 打开工程后自动后台建立索引 |
 | `sourceInsight.maxIndexFileSize` | `2097152` | 跳过超过该字节数的文件 |
+| `sourceInsight.performanceLogging` | `false` | 在输出面板记录索引、查询、构图和渲染耗时 |
 | `sourceInsight.followCursor` | `true` | 面板可见时跟随编辑器光标 |
 | `sourceInsight.trackingMode` | `symbol` | `symbol` 跟踪符号，`enclosing` 跟踪所在函数，`off` 关闭 |
 | `sourceInsight.autoReveal` | `false` | 光标变化时自动打开面板 |
-| `sourceInsight.contextLines` | `12` | 变量上下文行数 |
+| `sourceInsight.contextLines` | `12` | 旧版兼容项，当前不限制预览范围 |
 | `sourceInsight.contextLineNumbers` | `true` | Context 显示行号 |
-| `sourceInsight.maxContextLines` | `600` | Context 最多渲染行数 |
-| `sourceInsight.maxReferences` | `300` | 每个符号最多查询的引用/调用点 |
+| `sourceInsight.maxContextLines` | `600` | 旧版兼容项，当前按可见区域渲染 |
+| `sourceInsight.maxReferences` | `300` | 每个符号在当前模式下的有效引用位置上限 |
 | `sourceInsight.maxRelationNodes` | `500` | 关系树节点上限 |
 | `sourceInsight.defaultDepth` | `1` | 新 Relation 默认层级（1–6） |
 | `sourceInsight.debounceMs` | `280` | 跟随刷新防抖 |

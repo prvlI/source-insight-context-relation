@@ -42,6 +42,8 @@ import { getWebviewHtml } from './webview';
 import { FloatingViews } from './floatingViews';
 import { fileNameFromUri } from './core';
 import { ProjectIndex } from './projectIndex';
+import { isFontOrXml } from './indexExclude';
+import { changes, type IndexChanges } from './indexShard';
 
 const VIEW_ID = 'sourceInsight.contextRelation';
 const PANE_STATE_KEY = 'sourceInsight.openPanes';
@@ -56,6 +58,8 @@ interface ContextPaneState {
   matchSymbols: HostSymbol[];
   activeMatch: number;
   focus?: ContextFocus;
+  dirty?: boolean;
+  refreshing?: boolean;
 }
 
 class RelationTabState {
@@ -89,6 +93,10 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   private refreshTimer?: NodeJS.Timeout;
   private analysisRevision = 0;
   private lastAnalysisKey = '';
+  private analyzing?: { key: string; revision: number };
+  private nextTreeId = 0;
+  private readonly treeViews = new WeakMap<HostRelationTree,
+    Pick<RelationView, 'treeId' | 'root' | 'declaration' | 'left' | 'right'>>();
   private lastEditor: vscode.TextEditor | undefined;
   private hoverTarget?: { document: vscode.TextDocument; version: number; selection: vscode.Selection };
   private suppressFollowUntil = 0;
@@ -129,6 +137,9 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     this.log = vscode.window.createOutputChannel('Source Insight');
     this.projectIndex = new ProjectIndex(
       (message) => this.log.appendLine(`[${new Date().toISOString()}] ${message}`),
+      context.storageUri?.scheme === 'file'
+        ? vscode.Uri.joinPath(context.storageUri, `c-index-v1-${context.extension.packageJSON.version}`).fsPath
+        : undefined,
     );
     this.service = new SymbolService(
       (message) => this.log.appendLine(`[${new Date().toISOString()}] ${message}`),
@@ -175,9 +186,9 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       this.projectIndex.onProgress(status => {
         const message = { type: 'indexStatus', status } as const;
         this.windows.broadcast(message);
-        if (this.view && this.webviewReady) { void this.view.webview.postMessage(message); }
+        if (this.view?.visible && this.webviewReady) { void this.view.webview.postMessage(message); }
       }),
-      this.projectIndex.onUpdated(() => this.invalidateRelations()),
+      this.projectIndex.onUpdated(delta => this.invalidateViews(delta)),
       // Remember a deliberate editor hover without displaying a second tooltip or moving the caret.
       vscode.languages.registerHoverProvider('*', {
         provideHover: (document, position) => {
@@ -207,10 +218,14 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         if (!event.affectsConfiguration('sourceInsight')) {
           return;
         }
+        this.lastAnalysisKey = '';
         if (event.affectsConfiguration('sourceInsight.indexExclude')) {
           // An active index invalidates the graphs once its rescan completes.
           if (this.projectIndex.isReady()) { this.service.clearCaches(); }
-          else { this.invalidateRelations(); }
+          else { this.invalidateViews(); }
+        } else if (['maxReferences', 'maxRelationNodes', 'excludeMacros', 'excludedSymbols',
+          'expandDuplicateBranches', 'sortReferencesByFile'].some(key => event.affectsConfiguration(`sourceInsight.${key}`))) {
+          this.invalidateViews();
         }
         const configuration = vscode.workspace.getConfiguration('sourceInsight');
         this.followCursor = configuration.get<boolean>('followCursor') ?? true;
@@ -228,15 +243,24 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         if (!this.isSupportedDocument(document)) {
           return;
         }
-        this.invalidateRelations();
-        if (this.viewVisible && this.followCursor && this.trackingMode !== 'off') {
+        // A supported extension doesn't guarantee a shard: the file can be
+        // oversized, excluded, unreadable or handled only by a language server.
+        const key = document.uri.toString();
+        if (!this.projectIndex.isSupportedDocument(document) || !this.projectIndex.modelOfUri(key)) {
+          const delta = changes();
+          delta.files.add(key);
+          this.invalidateViews(delta);
+        }
+        if (this.activeEditor()?.document === document && this.viewVisible && this.followCursor && this.trackingMode !== 'off') {
           this.scheduleAnalysis(false, 120);
         }
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
+        this.service.releaseDocument(document);
         if (this.hoverTarget?.document === document) { this.hoverTarget = undefined; }
         if (this.lastEditor?.document === document) {
           this.lastEditor = undefined;
+          this.lastAnalysisKey = '';
         }
       }),
     );
@@ -260,12 +284,14 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     this.disposables.push(
       webviewView.webview.onDidReceiveMessage((message: WebviewMessage) => this.receiveMessage(message)),
       webviewView.onDidChangeVisibility(() => {
-        if (webviewView.visible) {
-          this.postState();
-          this.flushPendingFocus();
-          if (this.followCursor && this.trackingMode !== 'off') {
-            this.scheduleAnalysis(false);
-          }
+        if (!webviewView.visible) {
+          this.windows.resetState(webviewView.webview);
+          return;
+        }
+        this.postState();
+        this.flushPendingFocus();
+        if (this.followCursor && this.trackingMode !== 'off') {
+          this.scheduleAnalysis(false);
         }
       }),
       webviewView.onDidDispose(() => {
@@ -399,28 +425,102 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     }
   }
 
-  private invalidateRelations(): void {
-    this.service.clearCaches();
-    for (const tab of this.relationTabs) {
-      if (tab.tree && !tab.locked) { tab.dirty = true; }
+  private affected(tree: HostRelationTree, delta: IndexChanges): boolean {
+    // Provider-backed graphs don't expose a complete dependency set.
+    const root = tree.root.symbol?.indexDecl;
+    if (!root) { return true; }
+    if ((tree.mode === 'instances' || tree.mode === 'derived') &&
+        this.projectIndex.typeAffectedBy(root, delta.names)) { return true; }
+    for (const node of tree.nodeMap.values()) {
+      const symbol = node.symbol;
+      const decl = symbol?.indexDecl;
+      if (delta.files.has(node.openLocation.uri) || delta.names.has(node.name)
+        || node.sites.some(site => delta.files.has(site.location.uri))
+        || (symbol && (delta.files.has(symbol.definition.uri) || delta.names.has(symbol.name)))
+        || (symbol?.declaration && delta.files.has(symbol.declaration.uri))
+        || (decl && delta.names.has(decl.name))
+        || (decl?.baseType && delta.names.has(decl.baseType))) { return true; }
+      // A previously unresolved call can acquire a definition in a new file.
+      if (decl && (tree.mode === 'both' || tree.mode === 'callees')) {
+        const model = this.projectIndex.modelOfUri(decl.fileUri);
+        const calls = model?.isAssembly ? model.asmRefs : model?.calls;
+        if (calls?.some(call => call.line >= decl.line && call.line <= decl.endLine && delta.names.has(call.name))) {
+          return true;
+        }
+      }
     }
-    clearTimeout(this.refreshTimer);
-    this.refreshTimer = undefined;
-    this.scheduleRelationRefresh();
+    return false;
   }
 
-  private scheduleRelationRefresh(): void {
-    if (this.refreshTimer || !this.viewVisible || !this.panes.relation) { return; }
-    const pending = (tab: RelationTabState) => tab.dirty && !tab.locked && !tab.refreshToken
+  private invalidateViews(delta?: IndexChanges): void {
+    this.service.clearCaches();
+    // The caller under the caret can be unchanged while a definition, type
+    // or declaration in a different file moves. Preserve each tab's preview.
+    const previews = new Set([this.contextState, ...this.relationTabs.map(tab => tab.preview)]);
+    for (const preview of previews) {
+      if (!preview) { continue; }
+      const { context, symbol } = preview;
+      if (!delta || delta.files.has(context.fileUri) || delta.files.has(symbol.definition.uri)
+          || (symbol.declaration && delta.files.has(symbol.declaration.uri))
+          || (context.typeSymbol && delta.files.has(context.typeSymbol.definition.uri))) {
+        preview.dirty = true;
+        if (preview === this.contextState) { this.lastAnalysisKey = ''; }
+      }
+    }
+    for (const tab of this.relationTabs) {
+      if (tab.tree && !tab.locked && (!delta || this.affected(tab.tree, delta))) { tab.dirty = true; }
+    }
+    this.scheduleRefresh();
+  }
+
+  private scheduleRefresh(): void {
+    if (this.refreshTimer || !this.viewVisible) { return; }
+    const contextPending = () => this.panes.context && !this.contextLocked && !this.state.loading
+      && this.contextState?.dirty && !this.contextState.refreshing;
+    const pending = (tab: RelationTabState) => this.panes.relation && tab.dirty && !tab.locked && !tab.refreshToken
       && (tab === this.tab || (this.arrangement !== 'single' && !this.maximized));
-    if (!this.relationTabs.some(pending)) { return; }
+    if (!contextPending() && !this.relationTabs.some(pending)) { return; }
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = undefined;
-      if (!this.viewVisible || !this.panes.relation) { return; }
+      if (!this.viewVisible) { return; }
+      if (this.contextState && contextPending()) { void this.refreshContext(this.contextState); }
       for (const tab of this.relationTabs.filter(pending)) {
         void this.refreshRelation(tab, false);
       }
     }, 250);
+  }
+
+  /** Refresh the displayed target in place; do not follow a different editor,
+   * replace the active graph, or add a history entry during an index update. */
+  private async refreshContext(preview: ContextPaneState): Promise<void> {
+    preview.dirty = false;
+    preview.refreshing = true;
+    const stale = () => this.contextState !== preview || this.contextLocked || Boolean(preview.dirty)
+      || !this.relationTabs.length;
+    try {
+      const symbols = preview.matchSymbols.map(symbol => this.service.refreshRoot(symbol));
+      const symbol = symbols[preview.activeMatch] ?? this.service.refreshRoot(preview.symbol);
+      const matches = preview.matches.map((match, index) => {
+        const current = symbols[index];
+        return current ? { ...match, label: current.name, kindLabel: current.kindLabel, detail: current.detail } : match;
+      });
+      const context = await this.service.getContext(symbol, preview.view, symbols, matches,
+        preview.activeMatch, stale, preview.focus);
+      if (stale()) { return; }
+      Object.assign(preview, { context, symbol, matches, matchSymbols: symbols, view: context.activeView });
+      if (this.contextHistoryIndex >= 0) {
+        this.contextHistory[this.contextHistoryIndex] = { symbol, view: context.activeView };
+      }
+      this.updatePanels();
+    } catch (error) {
+      if (!stale() && !(error instanceof AnalysisCancelledError)) {
+        this.log.appendLine(`Context refresh failed: ${String(error)}`);
+      }
+    } finally {
+      preview.refreshing = false;
+      if (this.contextState !== preview || this.contextLocked) { preview.dirty = true; }
+      if (this.relationTabs.length) { this.scheduleRefresh(); }
+    }
   }
 
   private async lockedRefreshRoot(previous: HostSymbol, stale: () => boolean): Promise<HostSymbol> {
@@ -448,13 +548,14 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   private async refreshRelation(tab: RelationTabState, manual: boolean): Promise<void> {
     if (!tab.root || !tab.tree || (!manual && tab.locked)) { return; }
     if (manual) { this.service.clearCaches(); }
+    const start = performance.now();
     const token = Symbol();
     const previous = tab.tree;
     const stale = () => tab.refreshToken !== token || !this.relationTabs.includes(tab)
       || tab.tree !== previous || (!manual && tab.locked);
     tab.refreshToken = token;
     tab.dirty = false;
-    this.updatePanels();
+    if (manual) { this.updatePanels(); }
     try {
       const root = manual && tab.locked
         ? await this.lockedRefreshRoot(tab.root, stale)
@@ -468,6 +569,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       tab.root = root;
       tab.tree = tree;
       tab.mode = mode;
+      this.timing(`relation ${tab.id} ${manual ? 'manual' : 'auto'} nodes=${tree.totalNodes}`, performance.now() - start);
       if (changed && manual && tab.locked) { this.pushRelationHistory(tab); }
       if (tab === this.tab) { this.updateStatusBar(); }
     } catch (error) {
@@ -824,11 +926,14 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       return;
     }
     const key = this.selectionKey(editor);
-    if (!manual && key && key === this.lastAnalysisKey) {
+    if (!manual && key && (this.analyzing?.revision === this.analysisRevision
+      ? this.analyzing.key === key : key === this.lastAnalysisKey)) {
       return;
     }
 
     const revision = ++this.analysisRevision;
+    this.analyzing = { key, revision };
+    const start = performance.now();
     const stale = () => revision !== this.analysisRevision;
     this.state = {
       ...this.state,
@@ -854,6 +959,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       }
       const root = resolution.symbol;
       await this.service.findDeclarationFromReferences(root, stale).catch(() => undefined);
+      const resolved = performance.now();
       if (stale()) {
         return;
       }
@@ -880,6 +986,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       if (stale()) {
         return;
       }
+      const previewed = performance.now();
       if (needRelation) {
         tree = await this.builder.build(root, mode, depth, stale);
       }
@@ -920,8 +1027,12 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       };
       this.updateStatusBar();
       this.postState();
+      this.timing(`analysis resolve=${(resolved - start).toFixed(1)}ms context=${(previewed - resolved).toFixed(1)}ms `
+        + `relation+publish=${(performance.now() - previewed).toFixed(1)}ms`, performance.now() - start);
     } catch (error) {
       this.handleAnalysisError(error, revision, manual);
+    } finally {
+      if (this.analyzing?.revision === revision) { this.analyzing = undefined; }
     }
   }
 
@@ -1077,6 +1188,12 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
   }
 
   async onWebviewMessage(message: WebviewMessage & { fromTab?: string }): Promise<void> {
+    if (message.type === 'renderTiming') {
+      if (['context', 'relation'].includes(message.stage) && Number.isFinite(message.ms) && Number.isFinite(message.rows)) {
+        this.timing(`render ${message.stage} rows=${message.rows}`, message.ms);
+      }
+      return;
+    }
     if (message.type === 'setPaneVisible') {
       this.setPaneVisible(message.pane, message.visible);
       return;
@@ -1111,6 +1228,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
         break;
       case 'ready':
         this.webviewReady = true;
+        if (this.view) { this.windows.resetState(this.view.webview); }
         this.postState();
         this.flushPendingFocus();
         break;
@@ -1316,6 +1434,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     if (stale()) {
       return;
     }
+    this.treeViews.delete(tree);
     this.tab.tree = tree;
     this.state = {
       ...this.state,
@@ -1536,6 +1655,7 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       activeMatch: state.activeMatch,
       availableViews: context.availableViews,
       activeView: state.view,
+      contentId: context.contentId,
       lines: context.lines,
       startLine: context.startLine,
       endLine: context.endLine,
@@ -1562,13 +1682,21 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
       ? availableModesFor(relationRoot)
       : [{ value: tree.mode, label: '引用' }];
     const config = readConfig();
+    let nodes = this.treeViews.get(tree);
+    if (!nodes) {
+      nodes = {
+        treeId: ++this.nextTreeId,
+        root: this.toNodeView(tree.root),
+        declaration: tree.declaration ? this.toNodeView(tree.declaration) : undefined,
+        left: tree.left.map(node => this.toNodeView(node)),
+        right: tree.right.map(node => this.toNodeView(node)),
+      };
+      this.treeViews.set(tree, nodes);
+    }
     return {
       layout: tab.layout,
       rootKey: relationRoot?.key ?? tree.root.name,
-      root: this.toNodeView(tree.root),
-      declaration: tree.declaration ? this.toNodeView(tree.declaration) : undefined,
-      left: tree.left.map((node) => this.toNodeView(node)),
-      right: tree.right.map((node) => this.toNodeView(node)),
+      ...nodes,
       mode: tree.mode,
       modeLabel: available.find((entry) => entry.value === tree.mode)?.label ?? '关系',
       availableModes: available,
@@ -1660,16 +1788,21 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     this.postState();
   }
 
+  private timing(stage: string, ms: number): void {
+    if (this.state.performanceLogging) { this.log.appendLine(`[perf] ${stage} ${ms.toFixed(1)}ms`); }
+  }
+
   private postState(): void {
-    this.scheduleRelationRefresh();
+    this.scheduleRefresh();
+    this.state.performanceLogging = vscode.workspace.getConfiguration('sourceInsight').get<boolean>('performanceLogging', false);
     this.state.indexStatus = this.projectIndex.indexStatus;
     this.state.revision = this.analysisRevision;
     this.state.followCursor = this.followCursor;
     this.state.trackingMode = this.trackingMode;
     this.state.autoReveal = this.autoReveal;
     this.windows.showState(this.state);
-    if (this.view && this.webviewReady) {
-      void this.view.webview.postMessage({ type: 'state', state: this.state, display: this.windows.dockLayout });
+    if (this.view?.visible && this.webviewReady) {
+      this.windows.sendState(this.view.webview, this.state, this.windows.dockLayout);
     }
   }
 
@@ -1730,22 +1863,19 @@ export class SourceInsightController implements vscode.WebviewViewProvider, vsco
     if (['output', 'debug', 'vscode', 'git', 'gitlens', 'search-editor'].includes(scheme)) {
       return false;
     }
-    return document.uri.toString() !== '';
+    return document.uri.toString() !== '' && !isFontOrXml(document.uri.fsPath);
   }
 
   private selectionKey(editor: vscode.TextEditor): string {
     const document = editor.document;
-    const active = editor.selection.active;
-    const range = document.getWordRangeAtPosition(active, WORD_PATTERN);
-    const word = range ? document.getText(range) : '';
+    const selection = editor.selection;
+    const range = selection.isEmpty ? document.getWordRangeAtPosition(selection.active, WORD_PATTERN) : undefined;
+    const start = range?.start ?? selection.anchor;
+    const end = range?.end ?? selection.active;
     return [
       document.uri.toString(),
       document.version,
-      editor.selection.anchor.line,
-      editor.selection.anchor.character,
-      active.line,
-      active.character,
-      word,
+      start.line, start.character, end.line, end.character,
       this.trackingMode,
     ].join(':');
   }

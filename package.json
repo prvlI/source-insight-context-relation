@@ -371,7 +371,7 @@
           "default": 12,
           "minimum": 2,
           "maximum": 200,
-          "description": "变量或非函数符号在 Context 窗口中显示的上下文字行数。"
+          "description": "旧版上下文行数设置。当前 Context 可滚动查看整个文件，不受此值限制。"
         },
         "sourceInsight.contextLineNumbers": {
           "order": 1,
@@ -385,7 +385,7 @@
           "default": 600,
           "minimum": 40,
           "maximum": 3000,
-          "description": "Context 窗口最多渲染的行数；超长函数会在定义附近截断。"
+          "description": "旧版预览行数上限。当前 Context 按可见区域渲染，不按此值截断文件。"
         },
         "sourceInsight.maxReferences": {
           "order": 1,
@@ -393,7 +393,7 @@
           "default": 300,
           "minimum": 20,
           "maximum": 2000,
-          "description": "每个符号最多查询的引用/调用点数量。"
+          "description": "每个符号在当前关系模式下最多显示的有效位置数。声明和已排除的调用者不占额度；超过上限时在关系图中提示。"
         },
         "sourceInsight.maxRelationNodes": {
           "order": 1,
@@ -515,6 +515,12 @@
           "minimum": 65536,
           "description": "单个文件超过该字节数时跳过索引，避免超大生成文件拖慢索引。"
         },
+        "sourceInsight.performanceLogging": {
+          "order": 1,
+          "type": "boolean",
+          "default": false,
+          "description": "在“输出 → Source Insight”中记录索引、缓存、符号查询、关系图和 Context 渲染的耗时与数量。"
+        },
         "sourceInsight.indexExclude": {
           "order": 2,
           "type": "array",
@@ -522,7 +528,7 @@
           "items": { "type": "string", "minLength": 1 },
           "uniqueItems": true,
           "default": [],
-          "markdownDescription": "**排除目录和文件**。每项填写一条相对于工作区根目录的规则，例如 `**/test/**`、`sdk/vendor/**` 或 `**/*_generated.c`。更改后自动更新索引和未锁定的关系图。也可在命令面板运行 `Source Insight: 选择排除目录`。\n\n默认递归排除 `.codegraph`、`.cursor`、`.git`、`.vscode`、`node_modules`、`build`、`out`、`dist`、`Debug`、`Release`、`AUTOPACK`、`CHECK`、`UNPACK_TPK_NLD`，无需重复添加。"
+          "markdownDescription": "**排除目录和文件**。每项填写一条相对于工作区根目录的规则，例如 `**/test/**`、`sdk/vendor/**` 或 `**/*_generated.c`。更改后自动更新索引和未锁定的关系图。也可在命令面板运行 `Source Insight: 选择排除目录`。\n\n默认递归排除 `.codegraph`、`.cursor`、`.git`、`.vscode`、`node_modules`、`build`、`out`、`dist`、`Debug`、`Release`、`AUTOPACK`、`CHECK`、`UNPACK_TPK_NLD`、`font`、`fonts`，以及 XML、常见字体格式和 `lv_font_*.c` 等字体源码，无需重复添加。"
         }
       }
     }
@@ -531,7 +537,7 @@
     "compile": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "check": "tsc --noEmit",
-    "test": "node esbuild.mjs --test && node --test dist-test/core.test.cjs",
+    "test": "node esbuild.mjs --test && node --test dist-test/core.test.js test/virtualContext.test.cjs",
     "test:integration": "node esbuild.mjs && node test/integration/runTest.js",
     "test:index": "node esbuild.mjs && node test/integration/runTest.js --index",
     "test:cpp": "node esbuild.mjs && node test/integration/cppTest.js",
@@ -547,6 +553,7 @@
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.0.0",
     "esbuild": "^0.28.0",
+    "jsdom": "^27.4.0",
     "minimatch": "^10.2.6",
     "typescript": "^5.9.0",
     "ws": "^8.22.0"

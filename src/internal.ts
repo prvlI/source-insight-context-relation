@@ -111,6 +111,7 @@ export interface ContextFocus {
 }
 
 export interface HostContext {
+  contentId: number;
   symbol: HostSymbol;
   targetName: string;
   /** Actual document shown by the context window. */

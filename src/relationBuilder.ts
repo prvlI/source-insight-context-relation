@@ -356,8 +356,9 @@ export class RelationBuilder {
     tree.counts = countTree(tree.left, tree.right, tree.nodeMap);
     tree.totalNodes = tree.nodeMap.size;
     if (state.truncated) {
-      tree.warnings = [...new Set([...tree.warnings, '关系节点已达到上限，部分分支未展开。'])];
+      state.warnings.add('关系节点已达到上限，部分分支未展开。');
     }
+    tree.warnings = [...state.warnings];
     return tree;
   }
 
@@ -412,20 +413,11 @@ export class RelationBuilder {
       state.truncated = state.truncated || state.nodeCount >= state.options.maxNodes;
       return [];
     }
-    const references = await this.service.getReferences(symbol, isStale);
-    const filtered = references.filter((reference) => {
-      if (reference.role === 'declaration') {
-        return false;
-      }
-      if (state.options.excludedSymbols.includes(reference.callerName)) {
-        return false;
-      }
-      if (mode === 'callers') {
-        return reference.role === 'call';
-      }
-      return true;
-    });
-    const groups = groupReferences(filtered);
+    const { items, truncated } = await this.service.getReferences(symbol, isStale, mode);
+    if (truncated) {
+      state.warnings.add(`部分引用已截断，每个符号最多显示 ${items.length} 个有效位置。可调整 maxReferences。`);
+    }
+    const groups = groupReferences(items);
     const nodes: HostNode[] = [];
     let index = 0;
     for (const group of groups) {
@@ -740,7 +732,10 @@ export class RelationBuilder {
     parent: HostNode,
     state: BuildState,
   ): Promise<HostNode[]> {
-    const uses = await this.service.getMemberUses(symbol);
+    const { items: uses, truncated } = await this.service.getMemberUses(symbol);
+    if (truncated) {
+      state.warnings.add(`成员访问已截断，最多显示 ${this.getConfig().maxReferences} 个有效位置。可调整 maxReferences。`);
+    }
     if (uses.length === 0) {
       state.warnings.add('未找到该变量的成员访问（. / ->）。');
       return [];

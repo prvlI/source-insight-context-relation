@@ -5,6 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import './bookmarks.test';
+import './gitChanges.test';
+import { ContextSnapshots } from '../src/contextSnapshots';
+import { IndexClient } from '../src/indexClient';
+import { buildShard, changes, ShardStore } from '../src/indexShard';
 import { IndexCoverage } from '../src/indexCoverage';
 import { compileExclusions, directoryRule } from '../src/indexExclude';
 import {
@@ -63,6 +67,129 @@ test('built-in directory exclusions are recursive and match whole directory name
     assert.ok(!excluded(`module/${dir}_extra/a.c`), dir);
   }
   assert.ok(!excluded('src/CHECK.c'));
+});
+
+test('font assets, generated source and XML are excluded without matching unrelated substrings', () => {
+  const excluded = compileExclusions([], false);
+  for (const file of ['src/FONT/a/b.c', 'fonts/x.h', 'lv_font_helvetica_bold_72.c', 'font16.inc',
+    'foo_font.h', 'ui.XML', 'a.ttc', 'a.TTF', 'a.otf', 'a.WOFF2', 'a.bdf', 'a.fnt']) {
+    assert.ok(excluded(file), file);
+  }
+  for (const file of ['ui.xml.c', 'src/fontawesome_helpers.c', 'src/front.c', 'src/mod_gui_font_universal.c']) {
+    assert.ok(!excluded(file), file);
+  }
+});
+
+test('incremental replacement unlinks only obsolete declarations and occurrences', () => {
+  const store = new ShardStore();
+  const file = (uri: string, text: string) => ({ ...buildShard(uri, uri, text), version: 1, digest: '' });
+  const first = file('a.c', 'static int shared;\nint original(void) { return shared; }');
+  const second = file('b.c', 'static int shared;\nint untouched(void) { return shared; }');
+  store.replace('a.c', first, changes());
+  store.replace('b.c', second, changes());
+  const untouched = store.occurrences.get('untouched');
+  assert.equal(store.declarations('shared').length, 2);
+  const delta = changes();
+  store.replace('a.c', file('a.c', 'int replacement(void) { return 0; }'), delta);
+  assert.deepEqual([...delta.files], ['a.c']);
+  assert.ok(delta.names.has('original') && delta.names.has('replacement') && !delta.names.has('untouched'));
+  assert.equal(store.declarations('shared')[0].model, second.model);
+  assert.equal(store.occurrences.get('shared')?.size, 1);
+  assert.equal(store.occurrences.get('untouched'), untouched);
+  assert.ok(!store.occurrences.has('original'));
+  store.replace('a.c', undefined, changes());
+  assert.deepEqual(store.declarations('replacement'), []);
+  assert.equal(store.files.size, 1);
+});
+
+test('editing and reinserting a shard does not reorder the first references', () => {
+  const store = new ShardStore();
+  const put = (uri: string, tail = '') => store.replace(uri, {
+    ...buildShard(uri, uri, `void f(void) { target(); target(); }\n${tail}`), version: 1, digest: '',
+  }, changes());
+  const hits = () => store.occurrencesFor('target').map(([file, words]) => [file.uri, ...words.map(w => w.character)]);
+  put('b.c');
+  put('a.c');
+  const first = hits();
+  assert.deepEqual(first, [['a.c', 15, 25], ['b.c', 15, 25]]);
+  put('a.c', '// edit');
+  assert.deepEqual(hits(), first);
+  assert.deepEqual(store.occurrencesFor('missing'), []);
+});
+
+test('Context reuses open versions, drops closed documents and preserves a locked snapshot', () => {
+  const cache = new ContextSnapshots();
+  const doc = { version: 1, isClosed: false, lineCount: 1, lineAt() { return { text: `v${this.version}` }; } };
+  const locked = cache.get(doc);
+  assert.equal(cache.get(doc), locked);
+  doc.version++;
+  const updated = cache.get(doc);
+  assert.notEqual(updated.id, locked.id);
+  assert.equal(updated.lines[0].text, 'v2');
+  doc.isClosed = true;
+  cache.release(doc);
+  doc.isClosed = false;
+  const reopened = cache.get(doc);
+  assert.notEqual(reopened.id, updated.id);
+  cache.releaseClosed();
+  assert.equal(cache.get(doc), reopened);
+  doc.isClosed = true;
+  cache.releaseClosed();
+  doc.isClosed = false;
+  assert.notEqual(cache.get(doc).id, reopened.id);
+  assert.equal(locked.lines[0].text, 'v1');
+});
+
+test('Context bounds both recent document count and total cached lines', () => {
+  const cache = new ContextSnapshots(2, 5);
+  const doc = (lineCount: number) => ({ version: 1, isClosed: false, lineCount, lineAt: () => ({ text: 'int a;' }) });
+  const a = doc(1), b = doc(1), c = doc(1), large = doc(5), tooLarge = doc(6);
+  const first = cache.get(a);
+  const second = cache.get(b);
+  assert.equal(cache.get(a), first); // b is now the oldest
+  cache.get(c);
+  assert.equal(cache.get(a), first);
+  assert.notEqual(cache.get(b), second);
+  const saved = cache.get(large);
+  assert.equal(cache.get(large), saved);
+  assert.notEqual(cache.get(tooLarge), cache.get(tooLarge));
+  assert.equal(cache.get(large), saved);
+  assert.notEqual(cache.get(a), first);
+  assert.notEqual(cache.get(large), saved);
+});
+
+test('worker reuses disk cache across restarts; hash, corruption, dirty buffers and force are handled', async t => {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'si-cache-'));
+  let client = new IndexClient();
+  t.after(() => {
+    client.dispose();
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  });
+  const request = { uri: 'file:///a.c', path: 'a.c', source: Buffer.from('int first;'), cacheDir };
+  const cold = await client.index(request);
+  assert.equal(cold.source, 'parsed');
+  assert.equal((await client.index({ ...request, previous: cold.digest })).source, 'memory');
+  client.dispose();
+  client = new IndexClient();
+  const warm = await client.index(request);
+  assert.equal(warm.source, 'disk');
+  assert.equal(warm.shard?.declarations.get('first')?.[0], warm.shard?.model.decls[0]);
+  const edited = await client.index({ ...request, source: 'int unsaved;' });
+  assert.equal(edited.source, 'parsed');
+  assert.equal((await client.index(request)).source, 'disk');
+  const saved = { ...request, source: Buffer.from('int unsaved;') };
+  const result = await client.index({ ...saved, wasDirty: true, previous: edited.digest });
+  assert.equal(result.source, 'memory');
+  assert.equal(result.shard, undefined);
+  assert.equal((await client.index(saved)).source, 'disk');
+  assert.equal((await client.index({ ...request, force: true })).source, 'parsed');
+  const changed = await client.index({ ...request, source: Buffer.from('int other;') });
+  assert.equal(changed.source, 'parsed');
+  assert.ok(changed.shard?.occurrences.has('other'));
+  const files = fs.readdirSync(cacheDir);
+  assert.equal(files.length, 1);
+  fs.writeFileSync(path.join(cacheDir, files[0]), changed.digest + 'broken');
+  assert.equal((await client.index({ ...request, source: Buffer.from('int other;') })).source, 'parsed');
 });
 
 test('index rules exclude nested directories, but not similarly named files or folders', () => {

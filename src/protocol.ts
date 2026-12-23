@@ -25,6 +25,7 @@ export interface ContextMatchView {
 }
 
 export interface ContextView {
+  contentId: number;
   symbolName: string;
   targetName: string;
   /** File displayed by the context window. */
@@ -147,6 +148,7 @@ export interface RelationCounts {
 }
 
 export interface RelationView {
+  treeId: number;
   layout: LayoutMessage['layout'];
   rootKey: string;
   root: RelationNodeView;
@@ -180,6 +182,7 @@ export type PanelStatus = 'empty' | 'loading' | 'ready' | 'error';
 export type TrackingMode = 'symbol' | 'enclosing' | 'off';
 
 export interface PanelState {
+  performanceLogging?: boolean;
   indexStatus?: import('./indexCoverage').IndexStatus;
   revision: number;
   panes: Record<Pane, boolean>;
@@ -335,6 +338,7 @@ export interface ReadyMessage {
 }
 
 export type WebviewMessage =
+  | { type: 'renderTiming'; stage: 'context' | 'relation'; ms: number; rows: number }
   | { type: 'setPaneVisible'; pane: Pane; visible: boolean }
   | { type: 'arrange'; arrangement: Arrangement }
   | { type: 'maximize'; tabId: string }

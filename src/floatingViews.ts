@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import type { HostMessage, PaneLayout, PanelState, WebviewMessage } from './protocol';
+import type { HostMessage, PaneLayout, PanelState, RelationView, WebviewMessage } from './protocol';
 import { getWebviewHtml } from './webview';
 
 const titles = { both: 'Source Insight', context: 'Source Insight · Context', relation: 'Source Insight · Relation' };
@@ -7,6 +7,7 @@ const titles = { both: 'Source Insight', context: 'Source Insight · Context', r
 /** The dock and auxiliary windows share one controller and one project index. */
 export class FloatingViews implements vscode.Disposable {
   private readonly panels = new Map<PaneLayout, vscode.WebviewPanel>();
+  private readonly sent = new WeakMap<vscode.Webview, { contentId?: number; trees: Set<number> }>();
   private opening = Promise.resolve();
   private disposed = false;
 
@@ -33,10 +34,46 @@ export class FloatingViews implements vscode.Disposable {
   showState(state: PanelState): void {
     for (const [display, panel] of this.panels) {
       if (panel.visible) {
-        const message: HostMessage = { type: 'state', state, display };
-        void panel.webview.postMessage(message);
+        this.sendState(panel.webview, state, display);
+      } else {
+        this.resetState(panel.webview);
       }
     }
+  }
+
+  resetState(webview: vscode.Webview): void { this.sent.delete(webview); }
+
+  /** Webview messages are ordered. Only reference snapshots in the immediately
+   * preceding message for this exact window; ready always starts with a full state. */
+  sendState(webview: vscode.Webview, state: PanelState, display: PaneLayout | 'none'): void {
+    // Project before tracking IDs. Maximizing Relation hides Context only in a shared window.
+    const { panes, maximized, arrangement } = state;
+    const relation = panes.relation && (display === 'both' || display === 'relation') ? state.relation : undefined;
+    const context = panes.context && (display === 'both' || display === 'context') && !(maximized && relation)
+      ? state.context : undefined;
+    const split = relation && !maximized && arrangement !== 'single' && relation.tabs.length > 1;
+
+    const previous = this.sent.get(webview);
+    const trees = new Set<number>();
+    const compact = (view: RelationView) => {
+      trees.add(view.treeId);
+      if (!previous?.trees.has(view.treeId)) { return view; }
+      const { root, declaration, left, right, ...metadata } = view;
+      return metadata;
+    };
+    const payload = {
+      ...state,
+      // Context and toolbar actions still target the current tab when its tree is elsewhere.
+      activeTabId: relation ? undefined : state.relation?.activeTabId,
+      context: context && previous?.contentId === context.contentId ? { ...context, lines: undefined } : context,
+      relation: relation && compact(relation),
+      otherRelations: split ? state.otherRelations?.map(compact) : undefined,
+    };
+    this.sent.set(webview, { contentId: context?.contentId, trees });
+    void webview.postMessage({ type: 'state', state: payload, display }).then(
+      delivered => { if (!delivered) { this.resetState(webview); } },
+      () => this.resetState(webview),
+    );
   }
 
   broadcast(message: HostMessage): void {
@@ -130,6 +167,7 @@ export class FloatingViews implements vscode.Disposable {
       panel.webview.onDidReceiveMessage((message: WebviewMessage) => {
         if (this.panels.get(pane) !== panel) { return; }
         if (message.type === 'ready') {
+          this.resetState(panel.webview);
           this.changed();
         } else if (message.type === 'dock') {
           void this.dock(pane);

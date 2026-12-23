@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import {
   chooseBestDefinition,
   classifyReference,
+  compareLocations,
   dedupeLocations,
   isHeaderFile,
   locationKey,
@@ -14,9 +15,10 @@ import {
   isAsmFile,
   isCFile,
   type CDecl,
-  type CFileModel,
   type CKind,
 } from './cParser';
+import type { CFileModel } from './indexShard';
+import { ContextSnapshots } from './contextSnapshots';
 import {
   declKey,
   declLocation,
@@ -25,7 +27,6 @@ import {
   type CTypeTarget,
 } from './projectIndex';
 import type {
-  ContextLine,
   ContextMatchView,
   ContextViewKind,
   SourceLocation,
@@ -163,10 +164,17 @@ export interface ContextSymbolState {
   view: ContextViewKind;
 }
 
+interface ReferenceResult {
+  items: HostReference[];
+  declaration?: SourceLocation;
+  truncated: boolean;
+}
+
 export class SymbolService {
-  private readonly documentCache = new Map<string, Promise<vscode.TextDocument>>();
+  private readonly snapshots = new ContextSnapshots();
+  private readonly opening = new Map<string, Promise<vscode.TextDocument>>();
   private readonly symbolCache = new Map<string, { version: number; symbols: SymbolRecord[] }>();
-  private readonly referenceCache = new Map<string, HostReference[]>();
+  private referenceCache = new Map<string, ReferenceResult>();
   private readonly calleeCache = new Map<string, { symbol: HostSymbol; count: number }[]>();
   private readonly typeCache = new Map<string, HostSymbol | undefined>();
   private readonly memberCache = new Map<string, HostSymbol[]>();
@@ -180,13 +188,23 @@ export class SymbolService {
   ) {}
 
   clearCaches(): void {
-    this.referenceCache.clear();
+    // A slow provider may still complete after an invalidation. Its answer must
+    // not repopulate the new cache.
+    this.referenceCache = new Map();
     this.calleeCache.clear();
     this.typeCache.clear();
     this.memberCache.clear();
     this.derivedCache.clear();
     this.declarationCache.clear();
     this.symbolCache.clear();
+    this.snapshots.releaseClosed();
+  }
+
+  releaseDocument(document: vscode.TextDocument): void {
+    const key = document.uri.toString();
+    this.opening.delete(key);
+    this.symbolCache.delete(key);
+    this.snapshots.release(document);
   }
 
   async resolveEditorSymbol(
@@ -581,43 +599,49 @@ export class SymbolService {
     symbol: HostSymbol,
     isStale: () => boolean,
   ): Promise<SourceLocation | undefined> {
-    if (symbol.declaration) {
+    // The C index already resolved matching declarations when constructing the
+    // symbol. Context-only previews need not collect every caller as a fallback.
+    if (symbol.declaration || symbol.indexDecl) {
       return symbol.declaration;
     }
-    const refs = await this.getReferences(symbol, isStale);
-    const declaration = refs.find((reference) => reference.role === 'declaration');
-    if (declaration) {
-      symbol.declaration = declaration.location;
-      return declaration.location;
-    }
-    return undefined;
+    const { declaration } = await this.getReferences(symbol, isStale);
+    symbol.declaration = declaration;
+    return declaration;
   }
 
   async getReferences(
     symbol: HostSymbol,
     isStale: () => boolean,
-  ): Promise<HostReference[]> {
-    const cached = this.referenceCache.get(symbol.key);
-    if (cached) {
-      return cached;
-    }
+    mode: 'references' | 'callers' = 'references',
+  ): Promise<ReferenceResult> {
+    const cache = this.referenceCache;
+    const key = `${mode}:${symbol.key}`;
+    const cached = cache.get(key);
+    if (cached) { return cached; }
+    const config = this.getConfig();
+    const limit = config.maxReferences;
+    const excluded = new Set(config.excludedSymbols);
+    const started = performance.now();
+    let result: ReferenceResult;
     if (symbol.indexDecl && this.projectIndex) {
-      const config = this.getConfig();
-      const entries = this.projectIndex.referencesOf(symbol.indexDecl)
-        .slice(0, config.maxReferences);
-      const result = entries.map((entry) => this.mapIndexReference(entry));
-      if (config.sortReferencesByFile) {
-        result.sort((a, b) => {
-          const uriA = a.location.uri;
-          const uriB = b.location.uri;
-          return uriA !== uriB
-            ? uriA.localeCompare(uriB)
-            : a.location.startLine - b.location.startLine;
-        });
-      }
-      this.referenceCache.set(symbol.key, result);
-      return result;
+      // One extra qualifying site distinguishes an exact fit from truncation.
+      const entries = this.projectIndex.referencesOf(symbol.indexDecl, limit + 1, mode, excluded);
+      const truncated = entries.length > limit;
+      if (truncated) { entries.pop(); }
+      result = { items: entries.map(entry => this.mapIndexReference(entry)), truncated };
+    } else {
+      result = await this.providerReferences(symbol, isStale, mode, limit, excluded);
+      if (config.sortReferencesByFile) { result.items.sort((a, b) => compareLocations(a.location, b.location)); }
     }
+    if (vscode.workspace.getConfiguration('sourceInsight').get<boolean>('performanceLogging')) {
+      this.log(`[perf] ${mode} ${(performance.now() - started).toFixed(1)}ms count=${result.items.length} limit=${limit} truncated=${result.truncated}`);
+    }
+    cache.set(key, result);
+    return result;
+  }
+
+  private async providerReferences(symbol: HostSymbol, isStale: () => boolean, mode: 'references' | 'callers',
+    limit: number, excluded: ReadonlySet<string>): Promise<ReferenceResult> {
     const results = await this.executeProvider<unknown>(
       PROVIDER_REFERENCES,
       [
@@ -626,69 +650,62 @@ export class SymbolService {
       ],
       isStale,
     );
-    const locations: SourceLocation[] = [];
-    if (Array.isArray(results)) {
-      for (const item of results) {
-        const location = item as vscode.Location;
-        if (!location?.uri || !location.range) {
+    const result: ReferenceResult = { items: [], truncated: false };
+    if (!Array.isArray(results)) { return result; }
+    const seen = new Set([locationKey(symbol.definition)]);
+    if (symbol.declaration) { seen.add(locationKey(symbol.declaration)); }
+    // Resolve small ordered batches. Unreadable locations, declarations and
+    // excluded callers do not displace real use sites later in the answer.
+    let cursor = 0;
+    while (cursor < results.length) {
+      const batch: SourceLocation[] = [];
+      const batchSize = Math.min(5, limit + 1 - result.items.length);
+      while (cursor < results.length && batch.length < batchSize) {
+        const location = results[cursor++] as vscode.Location;
+        if (!location?.uri || !location.range || this.projectIndex?.isExcluded(location.uri)) {
           continue;
         }
-        locations.push(toSourceLocation(location.uri, location.range));
+        const source = toSourceLocation(location.uri, location.range);
+        const key = locationKey(source);
+        if (seen.has(key)) { continue; }
+        seen.add(key);
+        batch.push(source);
+      }
+      const inspected = await Promise.all(batch.map(location => this.inspectReference(symbol, location, isStale)));
+      for (const ref of inspected) {
+        if (!ref) { continue; }
+        if (ref.role === 'declaration') { result.declaration ??= ref.location; continue; }
+        if (excluded.has(ref.callerName) || (mode === 'callers' && ref.role !== 'call')) { continue; }
+        if (result.items.length >= limit) {
+          result.truncated = true;
+          return result;
+        }
+        result.items.push(ref);
       }
     }
-    const unique = dedupeLocations(locations.map((location) => ({ location })))
-      .map(({ location }) => location)
-      .filter((location) => !locationsEqual(location, symbol.definition))
-      .filter((location) => !symbol.declaration || !locationsEqual(location, symbol.declaration))
-      .slice(0, this.getConfig().maxReferences);
-
-    const enriched = await mapWithConcurrency(
-      unique,
-      5,
-      async (location): Promise<HostReference | undefined> => {
-        assertActive(isStale);
-        try {
-          const document = await this.getDocument(vscode.Uri.parse(location.uri), isStale);
-          const lineText = safeLineText(document, location.startLine);
-          let role: ReferenceClassification;
-          if (!symbol.isFunction && isHeaderFile(location.uri) && /\bextern\b/.test(lineText)) {
-            role = 'declaration';
-          } else {
-            role = classifyReference({
-              name: symbol.name,
-              lineText,
-              isHeader: isHeaderFile(location.uri),
-              isFunction: symbol.isFunction,
-            });
-          }
-          const records = await this.getDocumentSymbols(document, isStale);
-          const callerRecord = findEnclosingReferenceOwner(
-            records,
-            new vscode.Position(location.startLine, location.startCharacter),
-          );
-          const caller = callerRecord
-            ? this.symbolFromRecord(document, callerRecord)
-            : undefined;
-          return {
-            location,
-            role: role as HostReference['role'],
-            lineText,
-            caller,
-            callerName: caller?.name ?? '全局',
-          };
-        } catch (error) {
-          if (error instanceof AnalysisCancelledError) {
-            throw error;
-          }
-          this.log(`Reference inspection failed: ${String(error)}`);
-          return undefined;
-        }
-      },
-    );
-
-    const result = enriched.filter((item): item is HostReference => item !== undefined);
-    this.referenceCache.set(symbol.key, result);
     return result;
+  }
+
+  private async inspectReference(symbol: HostSymbol, location: SourceLocation,
+    isStale: () => boolean): Promise<HostReference | undefined> {
+    assertActive(isStale);
+    try {
+      const document = await this.getDocument(vscode.Uri.parse(location.uri), isStale);
+      if (location.startLine >= document.lineCount) { return undefined; }
+      const lineText = safeLineText(document, location.startLine);
+      const role: ReferenceClassification = !symbol.isFunction && isHeaderFile(location.uri) && /\bextern\b/.test(lineText)
+        ? 'declaration'
+        : classifyReference({ name: symbol.name, lineText, isHeader: isHeaderFile(location.uri), isFunction: symbol.isFunction });
+      if (role === 'declaration') { return { location, role, lineText, callerName: '声明' }; }
+      const records = await this.getDocumentSymbols(document, isStale);
+      const record = findEnclosingReferenceOwner(records, new vscode.Position(location.startLine, location.startCharacter));
+      const caller = record ? this.symbolFromRecord(document, record) : undefined;
+      return { location, role, lineText, caller, callerName: caller?.name ?? '全局' };
+    } catch (error) {
+      if (error instanceof AnalysisCancelledError) { throw error; }
+      this.log(`Reference inspection failed: ${String(error)}`);
+      return undefined;
+    }
   }
 
   async getCallees(
@@ -957,16 +974,12 @@ export class SymbolService {
 
   async getMemberUses(
     symbol: HostSymbol,
-  ): Promise<Array<{
-    member: string;
-    operator: '.' | '->';
-    field?: HostSymbol;
-    sites: Array<{ location: SourceLocation; role: 'read' | 'write' }>;
-  }>> {
+  ) {
     if (!symbol.indexDecl || !this.projectIndex) {
-      return [];
+      return { items: [], truncated: false };
     }
-    return this.projectIndex.memberUsesOf(symbol.indexDecl).map((entry) => {
+    const uses = this.projectIndex.memberUsesOf(symbol.indexDecl, this.getConfig().maxReferences);
+    const items = uses.items.map((entry) => {
       const target = entry.field ? this.projectIndex!.resolveTypeTarget(symbol.indexDecl!) : undefined;
       const model = target?.model ?? this.projectIndex!.modelOfUri(symbol.indexDecl!.fileUri);
       return {
@@ -978,6 +991,7 @@ export class SymbolService {
         sites: entry.sites,
       };
     });
+    return { items, truncated: uses.truncated };
   }
 
   async getDeclarationSites(
@@ -1023,14 +1037,7 @@ export class SymbolService {
     // scroll to any other line in the same file.
     const startLine = 0;
     const endLine = Math.max(0, document.lineCount - 1);
-    const lines: ContextLine[] = [];
-    for (let line = startLine; line <= endLine; line += 1) {
-      const text = safeLineText(document, line);
-      lines.push({
-        line,
-        text: text.length > 4000 ? `${text.slice(0, 4000)}…` : text,
-      });
-    }
+    const snapshot = this.snapshots.get(document);
 
     const availableViews: ContextViewKind[] = ['definition'];
     if (symbol.declaration) {
@@ -1049,7 +1056,8 @@ export class SymbolService {
       activeMatch,
       activeView: availableViews.includes(view) ? view : 'definition',
       availableViews,
-      lines,
+      lines: snapshot.lines,
+      contentId: snapshot.id,
       startLine,
       endLine,
       targetStartLine: aligned.startLine,
@@ -1081,13 +1089,15 @@ export class SymbolService {
     if (cached && cached.version === document.version) {
       return cached.symbols;
     }
+    const version = document.version;
     const results = await this.executeProvider<unknown>(
       PROVIDER_DOCUMENT_SYMBOLS,
       [document.uri],
       isStale,
     );
     const symbols = convertSymbols(results);
-    this.symbolCache.set(key, { version: document.version, symbols });
+    if (document.isClosed || version !== document.version) { return symbols; }
+    this.symbolCache.set(key, { version, symbols });
     if (this.symbolCache.size > 300) {
       const first = this.symbolCache.keys().next();
       if (!first.done) {
@@ -1101,16 +1111,25 @@ export class SymbolService {
     uri: vscode.Uri,
     isStale: () => boolean,
   ): Promise<vscode.TextDocument> {
+    assertActive(isStale);
     const key = uri.toString();
-    let promise = this.documentCache.get(key);
+    // Only share in-flight opens. VS Code already owns the open documents;
+    // retaining a resolved promise here would keep a closed document alive.
+    let promise = this.opening.get(key);
     if (!promise) {
       promise = Promise.resolve(vscode.workspace.openTextDocument(uri));
-      this.documentCache.set(key, promise);
-      promise.catch(() => this.documentCache.delete(key));
+      this.opening.set(key, promise);
     }
-    const document = await promise;
-    assertActive(isStale);
-    return document;
+    try {
+      const document = await promise;
+      assertActive(isStale);
+      if (!document.isClosed) { return document; }
+      const reopened = await vscode.workspace.openTextDocument(uri);
+      assertActive(isStale);
+      return reopened;
+    } finally {
+      if (this.opening.get(key) === promise) { this.opening.delete(key); }
+    }
   }
 
   async executeProvider<T>(
@@ -1134,7 +1153,8 @@ export class SymbolService {
       assertActive(isStale);
       // Language servers may return files outside the built-in index. Filter before
       // choosing a definition or limiting the number of references, not after rendering.
-      if (this.projectIndex && command !== PROVIDER_DOCUMENT_SYMBOLS && Array.isArray(value)) {
+      // References are filtered in the bounded collection loop, avoiding an extra full pass.
+      if (this.projectIndex && command !== PROVIDER_DOCUMENT_SYMBOLS && command !== PROVIDER_REFERENCES && Array.isArray(value)) {
         return value.filter(item => {
           const uri = item?.targetUri ?? item?.uri ?? item?.location?.uri;
           return !uri || !this.projectIndex!.isExcluded(uri);

@@ -876,7 +876,16 @@ body.is-resizing {
   min-width: 0;
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
+}
+
+.code-line-measure {
+  position: absolute;
+  top: 0;
+  width: 0;
+  height: var(--si-code-line-height);
+  visibility: hidden;
 }
 
 .code-notice {
@@ -892,9 +901,10 @@ body.is-resizing {
 }
 
 .code-table {
-  min-width: 100%;
+  min-width: max(100%, var(--si-code-width, 0px));
   width: max-content;
-  padding: 5px 0 10px;
+  /* Omitted rows occupy padding so the native scrollbars span the document. */
+  padding: calc(5px + var(--si-code-before, 0px)) 0 calc(10px + var(--si-code-after, 0px));
   font-family: var(--si-font-code);
   font-size: var(--si-font-code-size);
   line-height: var(--si-code-line-height);
@@ -927,8 +937,8 @@ body.is-resizing {
   position: sticky;
   left: 0;
   z-index: 1;
-  flex: 0 0 56px;
-  width: 56px;
+  flex: 0 0 auto;
+  width: max(56px, var(--si-line-digits, 4ch) + 16px);
   padding-right: 12px;
   color: color-mix(in srgb, var(--si-muted) 72%, transparent);
   background: var(--si-editor-bg);

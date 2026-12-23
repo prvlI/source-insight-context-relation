@@ -89,7 +89,13 @@
     trackingMode: 'symbol',
     autoReveal: false,
   };
-  let lastContextKey = '';
+  let contextWindow;
+  let contextFrame = 0;
+  const overscan = 12;
+  const lineMeasure = document.createElement('div');
+  lineMeasure.className = 'code-line-measure';
+  lineMeasure.setAttribute('aria-hidden', 'true');
+  els.codeScroll.appendChild(lineMeasure);
   let menuNodeId = '';
   let menuTabId = '';
   const graphs = new Map();
@@ -119,7 +125,13 @@
   };
 
   function post(message) {
-    vscode.postMessage({ fromTab: state.relation?.activeTabId, ...message });
+    vscode.postMessage({ fromTab: state.relation?.activeTabId ?? state.activeTabId, ...message });
+  }
+
+  function reportTiming(stage, start, rows) {
+    if (state.performanceLogging && rows > 0) {
+      post({ type: 'renderTiming', stage, ms: performance.now() - start, rows });
+    }
   }
 
   function escapeHtml(value) {
@@ -220,17 +232,26 @@
     renderEmptyState(data, busy);
     renderProviderState(data, busy);
 
+    if (!state.context && contextWindow) {
+      contextWindow = undefined;
+      els.codeTable.replaceChildren();
+      els.codeScroll.hidden = true;
+      els.contextFooter.hidden = true;
+    }
     if (!hasData()) {
       for (const graph of graphs.values()) { graph.dispose(); }
       graphs.clear();
       closeNodeMenu();
       return;
     }
-    if (state.context && (display === 'both' || display === 'context')) {
+    const contextVisible = display === 'context' || (display === 'both' && !document.body.classList.contains('maximized'));
+    if (state.context && contextVisible) {
       renderContext(state.context);
     }
     if (state.relation && (display === 'both' || display === 'relation')) {
-      renderRelation(state.relation);
+      const start = state.performanceLogging ? performance.now() : 0;
+      const rows = renderRelation(state.relation);
+      reportTiming('relation', start, rows);
     }
   }
 
@@ -286,6 +307,7 @@
   /* ------------------------------------------------------------- context */
 
   function renderContext(context) {
+    const start = state.performanceLogging ? performance.now() : 0;
     els.contextTitle.textContent = context.symbolName;
     els.contextTitle.title = context.symbolName;
     els.contextFile.hidden = !context.fileName;
@@ -326,56 +348,131 @@
     els.contextNotice.hidden = !notice;
     els.contextNotice.textContent = notice;
 
-    const key = [
-      context.filePath,
-      context.symbolName,
-      context.kindLabel,
-      context.activeView,
-      context.activeMatch,
-      context.startLine,
-      context.endLine,
-      context.targetStartLine,
-      fingerprintLines(context.lines),
-    ].join(':');
-    if (key === lastContextKey) {
-      return;
+    const snapshot = JSON.stringify([
+      context.filePath || context.fileName, context.contentId, context.languageId,
+      context.startLine, context.endLine, context.lines.length,
+    ]);
+    const target = JSON.stringify([
+      context.symbolName, context.targetName, context.activeView, context.activeMatch,
+      context.targetStartLine, context.targetEndLine, context.targetStartCharacter, context.targetEndCharacter,
+    ]);
+    const previous = contextWindow;
+    const changed = previous?.snapshot !== snapshot;
+    // Older hosts have no snapshot ID. Invalidate tokens on a fresh array, but
+    // don't move the user's scroll position on every unrelated state update.
+    if (changed || (context.contentId == null && previous.context.lines !== context.lines)) {
+      contextWindow = {
+        snapshot, highlighter: createHighlighter(context.languageId),
+        first: 0, end: 0, height: 0, dirty: true,
+      };
     }
-    lastContextKey = key;
+    contextWindow.context = context;
+    if (changed || previous.target !== target || previous.reveal) {
+      contextWindow.reveal = true;
+      contextWindow.dirty = true;
+    }
+    contextWindow.target = target;
+    if (contextWindow.dirty) {
+      paintContext(start);
+    }
+  }
 
-    const highlighter = createHighlighter(context.languageId || '');
+  function scheduleContextPaint() {
+    if (!contextWindow || contextFrame) { return; }
+    contextFrame = window.requestAnimationFrame(() => {
+      contextFrame = 0;
+      paintContext();
+    });
+  }
+
+  function paintContext(start) {
+    const view = contextWindow;
+    const scroll = els.codeScroll;
+    const table = els.codeTable;
+    if (!view || !scroll.clientHeight) { return; }
+    const { context, dirty, reveal } = view;
+    if (dirty && state.performanceLogging) { start ??= performance.now(); }
+    const height = lineMeasure.getBoundingClientRect().height || 20;
+    const resized = height !== view.height;
+    const count = context.lines.length;
+    const viewport = Math.max(1, scroll.clientHeight - els.contextNotice.offsetHeight);
+    let top = scroll.scrollTop;
+    if (reveal) {
+      top = (context.targetStartLine - context.startLine) * height - viewport * 0.28;
+    } else if (resized && view.height) {
+      top *= height / view.height;
+    }
+    top = clamp(top, 0, Math.max(0, count * height - viewport));
+    const first = Math.max(0, Math.floor(top / height) - overscan);
+    const end = Math.min(count, Math.ceil((top + viewport) / height) + overscan);
+    if (!dirty && !resized && first === view.first && end === view.end) { return; }
+
+    // Keep the widest encountered row in the scroll range even after it leaves
+    // the DOM. A new snapshot or font size gets its own width measurement.
+    if (resized) {
+      table.style.removeProperty('--si-code-width');
+    } else if (scroll.scrollWidth > scroll.clientWidth) {
+      table.style.setProperty('--si-code-width', `${scroll.scrollWidth}px`);
+    }
+    table.style.setProperty('--si-code-before', `${first * height}px`);
+    table.style.setProperty('--si-code-after', `${(count - end) * height}px`);
+    if (dirty) {
+      table.setAttribute('aria-rowcount', String(count));
+      table.style.setProperty('--si-line-digits', `${String(context.endLine + 1).length}ch`);
+    }
+    if (dirty || first >= view.end || end <= view.first) {
+      table.innerHTML = contextRows(view, first, end);
+    } else {
+      // Retain overlapping rows, including any selection in them.
+      for (let i = view.first; i < first; i++) { table.firstElementChild.remove(); }
+      for (let i = end; i < view.end; i++) { table.lastElementChild.remove(); }
+      if (first < view.first) {
+        table.insertAdjacentHTML('afterbegin', contextRows(view, first, view.first));
+      }
+      if (end > view.end) {
+        table.insertAdjacentHTML('beforeend', contextRows(view, view.end, end));
+      }
+    }
+    Object.assign(view, { first, end, height, dirty: false, reveal: false });
+    if (reveal || resized) { scroll.scrollTop = top; }
+    if (reveal) {
+      scroll.scrollLeft = 0;
+      const hit = table.querySelector('.is-target .symbol-hit');
+      if (hit) {
+        const bounds = hit.getBoundingClientRect();
+        const left = scroll.getBoundingClientRect().left;
+        if (bounds.right > left + scroll.clientWidth) {
+          scroll.scrollLeft = Math.max(0, bounds.left - left - scroll.clientWidth / 2);
+        }
+      }
+    }
+    if (dirty) { reportTiming('context', start, end - first); }
+  }
+
+  function contextRows({ context, highlighter }, first, end) {
     const targetName = context.targetName || context.symbolName;
+    highlighter.seek(context.lines, first);
     const rows = [];
-    for (const item of context.lines) {
+    for (let index = first; index < end; index++) {
+      const item = context.lines[index];
       const isTarget =
         item.line >= context.targetStartLine && item.line <= context.targetEndLine;
       const column = isTarget ? context.targetStartCharacter : 0;
       const marker = isTarget
         ? '<span class="definition-marker" aria-hidden="true"></span>'
         : '';
-      let highlighted = highlighter(item.text) || '&#8203;';
+      let highlighted = highlighter.highlight(item.text) || '&#8203;';
       if (isTarget && targetName) {
         highlighted = highlightSymbolInHtml(highlighted, targetName);
       }
       rows.push(
-        `<div class="code-line${isTarget ? ' is-target' : ''}" data-line="${item.line}" data-column="${column}" title="打开第 ${item.line + 1} 行">` +
+        `<div class="code-line${isTarget ? ' is-target' : ''}" role="row" aria-rowindex="${index + 1}" data-line="${item.line}" data-column="${column}" title="打开第 ${item.line + 1} 行">` +
           `<span class="line-number">${item.line + 1}</span>` +
           `<span class="code-text">${marker}${highlighted}</span>` +
           '</div>',
       );
     }
-    els.codeTable.innerHTML = rows.join('');
-    els.codeScroll.hidden = false;
-
-    window.requestAnimationFrame(() => {
-      const target = els.codeTable.querySelector('.code-line.is-target');
-      if (!target) {
-        return;
-      }
-      els.codeScroll.scrollTop = Math.max(
-        0,
-        target.offsetTop - els.codeScroll.clientHeight * 0.28,
-      );
-    });
+    return rows.join('');
   }
 
   function highlightSymbolInHtml(html, name) {
@@ -412,20 +509,6 @@
       return `下方已省略 · 显示到第 ${context.endLine + 1} 行 / 共 ${context.totalLines} 行`;
     }
     return '';
-  }
-
-  function fingerprintLines(lines) {
-    let hash = 2166136261;
-    for (const item of lines || []) {
-      hash ^= item.line;
-      hash = Math.imul(hash, 16777619);
-      const text = item.text || '';
-      for (let index = 0; index < text.length; index += 1) {
-        hash ^= text.charCodeAt(index);
-        hash = Math.imul(hash, 16777619);
-      }
-    }
-    return (hash >>> 0).toString(36);
   }
 
   /* ------------------------------------------------------------- relation */
@@ -472,6 +555,7 @@
 
   function renderGrid(relation) {
     const grid = $('relation-grid');
+    let renderedNodes = 0;
     const mode = state.maximized || relation.tabs.length === 1 ? 'single' : state.arrangement;
     grid.dataset.arrange = mode;
     els.relationLock.hidden = els.relationRefreshButton.hidden = mode !== 'single';
@@ -513,8 +597,13 @@
       lock.setAttribute('aria-label', lock.title);
       lock.setAttribute('aria-pressed', String(tab.locked));
       renderRefresh(tile.querySelector('.relation-refresh'), view);
+      // The graph replaces the tree's children only when its fingerprint changes.
+      const tree = state.performanceLogging && tile.querySelector('.tree');
+      const before = tree && tree.firstElementChild;
       graph.update(view);
+      if (tree && before !== tree.firstElementChild) { renderedNodes += view.totalNodes; }
     });
+    return renderedNodes;
   }
 
   function renderRelationTabs(relation) {
@@ -576,7 +665,7 @@
 
     renderWarnings(relation.warnings);
     els.relationFooter.hidden = false;
-    renderGrid(relation);
+    return renderGrid(relation);
   }
 
   function countSummary(relation) {
@@ -732,16 +821,70 @@
   function createHighlighter(languageId) {
     const language = String(languageId || '').toLowerCase();
     const python = language === 'python';
+    const cLike = /^(c|cpp|cuda-cpp|objective-c|objective-cpp|javascript|typescript|javascriptreact|typescriptreact|java|csharp|go|rust|swift|kotlin|php|scala|dart|json|jsonc)$/.test(language);
     let inBlockComment = false;
     let tripleQuote = '';
-    return function highlight(line) {
+    const stride = 128;
+    const checkpoints = [''];
+    const tokens = python ? /#|"""|'''|["']/g : /\/\/|\/\*|["'`]/g;
+
+    // Only look for multiline delimiters before the requested window. Retain
+    // one lexical state per block, not HTML or a token array for each line.
+    function seek(lines, first) {
+      if (!python && !cLike) { return; }
+      const block = Math.min(Math.floor(first / stride), checkpoints.length - 1);
+      let delimiter = checkpoints[block];
+      for (let i = block * stride; i < first; i++) {
+        delimiter = scan(lines[i].text, delimiter);
+        if ((i + 1) % stride === 0) { checkpoints[(i + 1) / stride] = delimiter; }
+      }
+      inBlockComment = delimiter === '*/';
+      tripleQuote = python ? delimiter : '';
+    }
+
+    function scan(text, delimiter) {
+      if (!delimiter && (python ? !text.includes('"""') && !text.includes("'''") : !text.includes('/*'))) {
+        return '';
+      }
+      let index = 0;
+      while (index < text.length) {
+        if (delimiter) {
+          const close = text.indexOf(delimiter, index);
+          if (close < 0) { return delimiter; }
+          index = close + delimiter.length;
+          delimiter = '';
+        }
+        tokens.lastIndex = index;
+        const match = tokens.exec(text);
+        if (!match || match[0] === '//' || match[0] === '#') { return ''; }
+        if (match[0].length === 1) {
+          index = quotedEnd(text, match.index);
+        } else {
+          delimiter = python ? match[0] : '*/';
+          index = tokens.lastIndex;
+        }
+      }
+      return delimiter;
+    }
+
+    function quotedEnd(text, start) {
+      for (let i = start + 1; i < text.length; i++) {
+        if (text[i] === '\\') { i++; }
+        else if (text[i] === text[start]) { return i + 1; }
+      }
+      return text.length;
+    }
+
+    return { seek, highlight };
+
+    function highlight(line) {
       if (!line) {
         return '';
       }
       if (python) {
         return highlightPython(line);
       }
-      if (/^(c|cpp|cuda-cpp|objective-c|objective-cpp|javascript|typescript|javascriptreact|typescriptreact|java|csharp|go|rust|swift|kotlin|php|scala|dart|json|jsonc)$/.test(language)) {
+      if (cLike) {
         return highlightCLike(line);
       }
       return escapeHtml(line);
@@ -749,6 +892,7 @@
       function highlightCLike(text) {
         const trimmed = text.trimStart();
         if (!inBlockComment && trimmed.startsWith('#')) {
+          inBlockComment = scan(text, '') === '*/';
           return `<span class="tok-preprocessor">${escapeHtml(text)}</span>`;
         }
         const out = [];
@@ -784,21 +928,7 @@
             continue;
           }
           if (char === '"' || char === "'" || char === '`') {
-            const quote = char;
-            let cursor = index + 1;
-            let escaped = false;
-            while (cursor < text.length) {
-              const current = text[cursor];
-              if (escaped) {
-                escaped = false;
-              } else if (current === '\\') {
-                escaped = true;
-              } else if (current === quote) {
-                cursor += 1;
-                break;
-              }
-              cursor += 1;
-            }
+            const cursor = quotedEnd(text, index);
             out.push(`<span class="tok-string">${escapeHtml(text.slice(index, cursor))}</span>`);
             index = cursor;
             continue;
@@ -874,20 +1004,7 @@
             continue;
           }
           if (char === '"' || char === "'") {
-            let cursor = index + 1;
-            let escaped = false;
-            while (cursor < text.length) {
-              const current = text[cursor];
-              if (escaped) {
-                escaped = false;
-              } else if (current === '\\') {
-                escaped = true;
-              } else if (current === char) {
-                cursor += 1;
-                break;
-              }
-              cursor += 1;
-            }
+            const cursor = quotedEnd(text, index);
             out.push(`<span class="tok-string">${escapeHtml(text.slice(index, cursor))}</span>`);
             index = cursor;
             continue;
@@ -928,7 +1045,7 @@
         }
         return out.join('');
       }
-    };
+    }
   }
 
   /* ------------------------------------------------------------- layout */
@@ -1076,6 +1193,13 @@
     }
   });
 
+  els.codeScroll.addEventListener('scroll', scheduleContextPaint, { passive: true });
+  window.addEventListener('resize', scheduleContextPaint);
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(scheduleContextPaint);
+    observer.observe(els.codeScroll);
+    observer.observe(lineMeasure);
+  }
   els.codeTable.addEventListener('click', (event) => {
     const row = event.target.closest('.code-line');
     if (!row) {
@@ -1118,8 +1242,22 @@
       return;
     }
     if (message.type === 'state') {
+      const next = message.state;
+      if (!next) { return; }
+      if (next.context && !next.context.lines && next.context.contentId === state.context?.contentId) {
+        next.context.lines = state.context?.lines;
+      }
+      const old = [state.relation, ...(state.otherRelations || [])];
+      for (const view of [next.relation, ...(next.otherRelations || [])]) {
+        if (!view || view.root) { continue; }
+        const previous = old.find(candidate => candidate?.treeId === view.treeId);
+        if (!previous) { post({ type: 'ready' }); return; }
+        const { root, declaration, left, right } = previous;
+        Object.assign(view, { root, declaration, left, right });
+      }
+      if (next.context && !next.context.lines) { post({ type: 'ready' }); return; }
       document.body.dataset.host = message.display ?? 'both';
-      state = message.state || state;
+      state = next;
       render();
       return;
     }

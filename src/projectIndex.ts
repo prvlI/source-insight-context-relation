@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import { IndexCoverage, type IndexPhase, type IndexStatus } from './indexCoverage';
-import { EXCLUDE_GLOB } from './indexExclude';
+import { EXCLUDE_GLOB, isFontOrXml } from './indexExclude';
+import { IndexClient } from './indexClient';
+import { changes, ShardStore, type CFileModel, type IndexChanges } from './indexShard';
 import { IndexScope, SOURCE_GLOB, watchGitHead } from './indexWatch';
 import {
   classifyCUse,
@@ -8,9 +10,7 @@ import {
   findWordAtLine,
   isHeaderPath,
   isIndexablePath,
-  parseSourceFile,
   type CDecl,
-  type CFileModel,
   type CKind,
   type CUseRole,
   type CWord,
@@ -111,11 +111,20 @@ function isSameKindFamily(a: CKind, b: CKind): boolean {
     || a === b;
 }
 
+interface IndexTiming {
+  memory: number;
+  disk: number;
+  parsed: number;
+  workerMs: number;
+  publishMs: number;
+  cacheErrors: number;
+}
+
 export class ProjectIndex implements vscode.Disposable {
-  private readonly models = new Map<string, { model: CFileModel; version: number }>();
-  private nameIndex = new Map<string, IndexedDecl[]>();
-  /** name -> parallel [model, word-index] arrays built from indexed files. */
-  private occurrenceIndex = new Map<string, { models: CFileModel[]; wordIndexes: number[] }>();
+  private readonly store = new ShardStore();
+  private readonly models = this.store.files;
+  private readonly client = new IndexClient();
+  private forceRebuild = false;
   private indexPromise: Promise<void> | undefined;
   private ready = false;
   private disposed = false;
@@ -123,7 +132,7 @@ export class ProjectIndex implements vscode.Disposable {
   private readonly coverage = new IndexCoverage();
   private readonly scope = new IndexScope();
   private readonly progress = new vscode.EventEmitter<IndexStatus>();
-  private readonly updated = new vscode.EventEmitter<void>();
+  private readonly updated = new vscode.EventEmitter<IndexChanges | undefined>();
   readonly onProgress = this.progress.event;
   readonly onUpdated = this.updated.event;
   private status = this.coverage.snapshot(this.enabled ? 'idle' : 'disabled');
@@ -137,7 +146,7 @@ export class ProjectIndex implements vscode.Disposable {
     return vscode.workspace.getConfiguration('sourceInsight').get<boolean>('enableProjectIndex') !== false;
   }
 
-  constructor(private readonly log: (message: string) => void) {
+  constructor(private readonly log: (message: string) => void, private readonly cacheDir?: string) {
     const watcher = vscode.workspace.createFileSystemWatcher(SOURCE_GLOB);
     const rescan = () => this.requestScan();
     this.watchers.push(
@@ -145,7 +154,7 @@ export class ProjectIndex implements vscode.Disposable {
       watcher.onDidChange(uri => this.queue(uri)),
       watcher.onDidCreate(uri => this.queue(uri)),
       watcher.onDidDelete(uri => this.queue(uri)),
-      watchGitHead(rescan, log),
+      watchGitHead(rescan, log, files => files.forEach(uri => this.queue(uri))),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
         this.scope.reset();
         rescan();
@@ -205,16 +214,15 @@ export class ProjectIndex implements vscode.Disposable {
       watcher.dispose();
     }
     this.watchers.length = 0;
-    this.models.clear();
-    this.nameIndex.clear();
-    this.occurrenceIndex.clear();
+    this.client.dispose();
+    this.store.clear();
   }
 
   isSupportedDocument(document: vscode.TextDocument): boolean {
     if (document.uri.scheme !== 'file') {
       return false;
     }
-    return isIndexablePath(document.uri.fsPath);
+    return isIndexablePath(document.uri.fsPath) && !isFontOrXml(document.uri.fsPath);
   }
 
   isReady(): boolean {
@@ -222,7 +230,7 @@ export class ProjectIndex implements vscode.Disposable {
   }
 
   isExcluded(uri: vscode.Uri): boolean {
-    return this.scope.excluded(uri);
+    return isFontOrXml(uri.fsPath) || this.scope.excluded(uri);
   }
 
   private report(phase?: IndexPhase, throttle = false, error?: string): void {
@@ -274,7 +282,7 @@ export class ProjectIndex implements vscode.Disposable {
 
   async rebuild(): Promise<void> {
     if (this.disposed) { return; }
-    if (!this.indexPromise || this.status.phase === 'updating') { this.rescan = true; }
+    this.rescan = this.forceRebuild = true;
     await this.runQueue();
   }
 
@@ -292,12 +300,19 @@ export class ProjectIndex implements vscode.Disposable {
 
   private async drain(): Promise<void> {
     const started = Date.now();
+    const delta = changes();
+    const stats: IndexTiming = { memory: 0, disk: 0, parsed: 0, workerMs: 0, publishMs: 0, cacheErrors: 0 };
+    let reset = false;
+    let scanned = false;
     while (!this.disposed && (this.rescan || this.pending.size)) {
       const full = this.rescan;
+      const force = this.forceRebuild;
+      reset ||= force || !this.enabled;
       this.rescan = false;
       let files = [...this.pending.values()];
       this.pending.clear();
       if (full) {
+        scanned = true;
         this.coverage.reset();
         this.report('scanning');
         // Prune built-in directories during discovery, then use the same folder-specific
@@ -305,31 +320,38 @@ export class ProjectIndex implements vscode.Disposable {
         files = this.enabled ? (await vscode.workspace.findFiles(SOURCE_GLOB, EXCLUDE_GLOB))
           .filter(uri => !this.isExcluded(uri)) : [];
         if (this.disposed) { return; }
-        this.models.clear();
-        this.nameIndex.clear();
-        this.occurrenceIndex.clear();
         this.coverage.reset(files.map(uri => uri.toString()));
+        for (const key of this.models.keys()) {
+          if (!this.coverage.has(key)) { this.store.replace(key, undefined, delta); }
+        }
         for (const key of this.pending.keys()) { this.coverage.set(key, 'pending'); }
       }
-      await this.parseBatch(files, full ? 'building' : 'updating');
+      await this.parseBatch(files, full ? 'building' : 'updating', force, delta, stats);
+      if (!this.rescan) { this.forceRebuild = false; }
     }
     if (this.disposed) { return; }
-    this.rebuildIndexes();
     this.ready = true;
     this.report(this.enabled ? undefined : 'disabled');
     this.log(`C index ${this.status.phase}: ${this.status.current}/${this.status.total} files, `
       + `${this.status.skipped} skipped, ${this.status.failed} failed in ${Date.now() - started}ms.`);
-    this.updated.fire();
+    if (vscode.workspace.getConfiguration('sourceInsight').get<boolean>('performanceLogging')) {
+      this.log(`[perf] index ${Date.now() - started}ms changed=${delta.files.size} parsed=${stats.parsed} `
+        + `disk=${stats.disk} unchanged=${stats.memory} worker=${stats.workerMs.toFixed(1)}ms `
+        + `publish=${stats.publishMs.toFixed(1)}ms cacheErrors=${stats.cacheErrors}`);
+    }
+    // Exclusion changes can affect provider-only files (e.g. .cpp) even if
+    // every C shard was reused. An empty delta still refreshes provider trees.
+    if (reset || scanned || delta.files.size) { this.updated.fire(reset ? undefined : delta); }
   }
 
-  private async parseBatch(files: vscode.Uri[], phase: 'building' | 'updating'): Promise<void> {
+  private async parseBatch(files: vscode.Uri[], phase: 'building' | 'updating', force: boolean,
+    delta: IndexChanges, stats: IndexTiming): Promise<void> {
     this.report(phase);
     const maxSize = Math.max(65536, vscode.workspace.getConfiguration('sourceInsight')
       .get<number>('maxIndexFileSize') ?? 2 * 1024 * 1024);
     const docs = new Map(vscode.workspace.textDocuments.map(doc => [doc.uri.toString(), doc]));
-    const decoder = new TextDecoder('utf-8');
     let cursor = 0;
-    const worker = async () => {
+    const processNext = async () => {
       while (!this.disposed && !this.rescan && cursor < files.length) {
         const uri = files[cursor++];
         const key = uri.toString();
@@ -341,18 +363,32 @@ export class ProjectIndex implements vscode.Disposable {
           const buffer = dirty ? doc.getText() : undefined;
           const size = buffer === undefined ? stat.size : Buffer.byteLength(buffer, 'utf8');
           if (size > maxSize) {
-            this.models.delete(key);
+            this.store.replace(key, undefined, delta);
             this.coverage.set(key, 'skipped');
           } else {
-            const text = buffer ?? decoder.decode(await vscode.workspace.fs.readFile(uri));
+            const source = buffer ?? await vscode.workspace.fs.readFile(uri);
             if (this.pending.has(key) || this.disposed) { continue; }
-            const model = parseSourceFile(key, uri.fsPath, text);
-            this.models.set(key, { model, version: dirty ? doc.version : -1 });
+            const prev = this.models.get(key);
+            const version = dirty ? doc.version : -1;
+            const result = await this.client.index({
+              uri: key, path: uri.fsPath, source, force, cacheDir: this.cacheDir,
+              previous: prev?.digest,
+              wasDirty: Boolean(this.cacheDir && !dirty && prev && prev.version !== -1),
+            });
+            stats[result.source]++;
+            stats.workerMs += result.elapsed;
+            if (result.cacheError && ++stats.cacheErrors === 1) { this.log(`Index cache: ${result.cacheError}`); }
+            if (this.pending.has(key) || this.disposed || this.rescan) { continue; }
+            const start = performance.now();
+            if (result.shard && (force || prev?.digest !== result.digest)) {
+              this.store.replace(key, { ...result.shard, version, digest: result.digest }, delta);
+            } else if (prev) { prev.version = version; }
+            stats.publishMs += performance.now() - start;
             this.coverage.set(key, 'current');
           }
         } catch (error) {
           if (this.pending.has(key) || this.disposed) { continue; }
-          this.models.delete(key);
+          this.store.replace(key, undefined, delta);
           if (error instanceof vscode.FileSystemError && error.code === 'FileNotFound') {
             this.coverage.set(key, undefined);
           } else {
@@ -363,7 +399,7 @@ export class ProjectIndex implements vscode.Disposable {
         this.report(phase, true);
       }
     };
-    await Promise.all(Array.from({ length: Math.min(8, files.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(3, files.length) }, processNext));
   }
 
   private async loadDocument(document: vscode.TextDocument): Promise<void> {
@@ -375,9 +411,13 @@ export class ProjectIndex implements vscode.Disposable {
       return;
     }
     try {
-      const model = parseSourceFile(key, document.uri.fsPath, document.getText());
-      this.models.set(key, { model, version: document.version });
-      this.rebuildIndexes();
+      const version = document.version;
+      const result = await this.client.index({ uri: key, path: document.uri.fsPath, source: document.getText() });
+      if (this.disposed || document.version !== version || document.isClosed || !result.shard ||
+          this.isExcluded(document.uri) || (this.enabled && vscode.workspace.getWorkspaceFolder(document.uri))) { return; }
+      const delta = changes();
+      this.store.replace(key, { ...result.shard, version, digest: result.digest }, delta);
+      this.updated.fire(delta);
     } catch (error) {
       this.log(`Load document failed: ${key}: ${String(error)}`);
     }
@@ -388,7 +428,8 @@ export class ProjectIndex implements vscode.Disposable {
     if (this.isExcluded(uri)) {
       // Explicit queries can inspect this buffer, but must never publish it to other lookups.
       const open = vscode.workspace.textDocuments.find(doc => doc.uri.toString() === key);
-      return open ? parseSourceFile(key, uri.fsPath, open.getText()) : undefined;
+      if (!open || isFontOrXml(uri.fsPath)) { return undefined; }
+      return (await this.client.index({ uri: key, path: uri.fsPath, source: open.getText() })).shard?.model;
     }
     const existing = this.models.get(key);
     // Managed files are read only by the queue. Reopening a clean editor here could
@@ -408,42 +449,6 @@ export class ProjectIndex implements vscode.Disposable {
     } catch (error) {
       this.log(`Open document failed: ${key}: ${String(error)}`);
       return undefined;
-    }
-  }
-
-  private rebuildIndexes(): void {
-    this.nameIndex = new Map();
-    this.occurrenceIndex = new Map();
-    const addName = (name: string, entry: IndexedDecl): void => {
-      if (!name) {
-        return;
-      }
-      const list = this.nameIndex.get(name);
-      if (list) {
-        list.push(entry);
-      } else {
-        this.nameIndex.set(name, [entry]);
-      }
-    };
-    for (const { model } of this.models.values()) {
-      for (const decl of model.decls) {
-        addName(decl.name, { decl, model });
-        if (decl.members) {
-          for (const member of decl.members) {
-            addName(member.name, { decl: member, model });
-          }
-        }
-      }
-      for (let wordIndex = 0; wordIndex < model.words.length; wordIndex += 1) {
-        const name = model.words[wordIndex].name;
-        const list = this.occurrenceIndex.get(name);
-        if (list) {
-          list.models.push(model);
-          list.wordIndexes.push(wordIndex);
-        } else {
-          this.occurrenceIndex.set(name, { models: [model], wordIndexes: [wordIndex] });
-        }
-      }
     }
   }
 
@@ -579,7 +584,7 @@ export class ProjectIndex implements vscode.Disposable {
   }
 
   lookupByName(word: string, uri: string, line: number): CResolution | undefined {
-    const candidates = this.nameIndex.get(word);
+    const candidates = this.store.declarations(word);
     if (!candidates || candidates.length === 0) {
       return undefined;
     }
@@ -598,7 +603,7 @@ export class ProjectIndex implements vscode.Disposable {
   }
 
   private alternativesFor(decl: CDecl, model: CFileModel): CDecl[] {
-    const candidates = this.nameIndex.get(decl.name) ?? [];
+    const candidates = this.store.declarations(decl.name);
     return candidates
       .filter((entry) => isSameKindFamily(entry.decl.kind, decl.kind))
       .map((entry) => entry.decl)
@@ -619,7 +624,7 @@ export class ProjectIndex implements vscode.Disposable {
     }
     const fileScoped = /\bstatic\b/.test(decl.storage)
       && (decl.kind === 'function' || decl.kind === 'variable');
-    const candidates = (this.nameIndex.get(decl.name) ?? [])
+    const candidates = this.store.declarations(decl.name)
       .filter((entry) => isSameKindFamily(entry.decl.kind, decl.kind)
         && entry.decl.isDefinition
         && (!fileScoped || entry.decl.fileUri === decl.fileUri))
@@ -645,7 +650,7 @@ export class ProjectIndex implements vscode.Disposable {
     }
     const fileScoped = /\bstatic\b/.test(decl.storage)
       && (decl.kind === 'function' || decl.kind === 'variable');
-    const candidates = (this.nameIndex.get(decl.name) ?? [])
+    const candidates = this.store.declarations(decl.name)
       .filter((entry) => (
         isSameKindFamily(entry.decl.kind, decl.kind)
         && !entry.decl.isDefinition
@@ -666,6 +671,22 @@ export class ProjectIndex implements vscode.Disposable {
 
   /* ------------------------------------------------------------------ types */
 
+  /** A new `Alias variable` doesn't mention the underlying struct and isn't
+   * present in its old instance tree. Check only names in the changed files. */
+  typeAffectedBy(decl: CDecl, names: ReadonlySet<string>): boolean {
+    const target = this.resolveTypeTarget(decl).decl ?? decl;
+    if (names.has(target.name)) { return true; }
+    const key = declKey(target);
+    for (const name of names) {
+      for (const entry of this.store.declarations(name)) {
+        if (entry.decl.kind !== 'typedef') { continue; }
+        const resolved = this.resolveTypeTarget(entry.decl).decl;
+        if (resolved && declKey(resolved) === key) { return true; }
+      }
+    }
+    return false;
+  }
+
   resolveTypeTarget(decl: CDecl | undefined, visited = 0): CTypeTarget {
     if (!decl || visited > 8) {
       return { name: '', isPointer: false, aliasPointer: false };
@@ -683,7 +704,7 @@ export class ProjectIndex implements vscode.Disposable {
     if (!baseType) {
       return { name: '', isPointer: decl.isPointer, aliasPointer: false };
     }
-    const candidates = this.nameIndex.get(stripTypePrefix(baseType)) ?? [];
+    const candidates = this.store.declarations(stripTypePrefix(baseType));
     const target = candidates.find((entry) => (
       entry.decl.kind === 'typedef'
       || entry.decl.kind === 'struct'
@@ -802,71 +823,44 @@ export class ProjectIndex implements vscode.Disposable {
 
   /* ------------------------------------------------------------- references */
 
-  referencesOf(decl: CDecl): CReferenceEntry[] {
-    const occurrences = this.occurrenceIndex.get(decl.name)
-      ?? { models: [] as CFileModel[], wordIndexes: [] as number[] };
-    const sameNameDecls = (this.nameIndex.get(decl.name) ?? [])
-      .filter((entry) => isSameKindFamily(entry.decl.kind, decl.kind))
-      .map((entry) => entry.decl);
+  referencesOf(decl: CDecl, limit = Infinity, mode: 'references' | 'callers' = 'references',
+    excluded?: ReadonlySet<string>): CReferenceEntry[] {
+    if (limit <= 0) { return []; }
     const result: CReferenceEntry[] = [];
     // `static` functions and variables are file scoped in C: references of a
     // same-named static symbol in another translation unit are unrelated.
     const fileScoped = /\bstatic\b/.test(decl.storage)
       && (decl.kind === 'function' || decl.kind === 'variable');
-    for (let index = 0; index < occurrences.models.length; index += 1) {
-      const model = occurrences.models[index];
-      const word = model.words[occurrences.wordIndexes[index]];
-      if (!word) {
-        continue;
-      }
-      if (fileScoped && model.uri !== decl.fileUri) {
-        continue;
-      }
-      const isDeclarationSite = sameNameDecls.some((entry) => (
-        entry.line === word.line
-        && word.character >= entry.nameStart
-        && word.character <= entry.nameEnd
-      ));
-      if (isDeclarationSite) {
-        const declaration = sameNameDecls.find((entry) => entry.line === word.line
-          && word.character >= entry.nameStart
-          && word.character <= entry.nameEnd);
-        if (declaration && declKey(declaration) === declKey(decl)) {
-          continue;
+    for (const [model, words] of this.store.occurrencesFor(decl.name)) {
+      if (fileScoped && model.uri !== decl.fileUri) { continue; }
+      const sameNameDecls = this.models.get(model.uri)?.declarations.get(decl.name);
+      for (const word of words) {
+        const declaration = sameNameDecls?.find(entry => entry.line === word.line
+          && isSameKindFamily(entry.kind, decl.kind)
+          && word.character >= entry.nameStart && word.character <= entry.nameEnd);
+        // Declarations have a separate view and must not consume the sites budget.
+        if (declaration) { continue; }
+        const lineText = model.lines[word.line] ?? '';
+        if (decl.kind === 'variable' || decl.kind === 'field') {
+          const member = /(?:\.|->)\s*$/.test(lineText.slice(0, word.character));
+          if (member !== (decl.kind === 'field')) { continue; }
         }
+        const role = model.isAssembly
+          ? asmRole(model, word.line, word.character)
+          : classifyCUse(lineText, word.character, word.endCharacter, decl.kind, Boolean(decl.isFunctionLikeMacro));
+        if (role === 'declaration' || (mode === 'callers' && role !== 'call')) { continue; }
+        const owner = this.ownerOf(model, word.line);
+        if (excluded?.has(owner?.decl.name ?? '全局')) { continue; }
         result.push({
           location: wordLocation(model, word),
-          role: 'declaration',
-          lineText: model.lines[word.line] ?? '',
-          owner: undefined,
-          ownerModel: model,
-          ownerName: '声明',
+          role,
+          lineText,
+          owner: owner?.decl,
+          ownerModel: owner?.model,
+          ownerName: owner?.decl.name ?? '',
         });
-        continue;
+        if (result.length >= limit) { return result; }
       }
-      const lineText = model.lines[word.line] ?? '';
-      const before = lineText.slice(0, word.character);
-      if (decl.kind === 'variable') {
-        // Member access belongs to the struct field, not to a same-named var.
-        if (/(?:\.|->)\s*$/.test(before)) {
-          continue;
-        }
-      }
-      if (decl.kind === 'field' && !/(?:\.|->)\s*$/.test(before)) {
-        continue;
-      }
-      const role = model.isAssembly
-        ? asmRole(model, word.line, word.character)
-        : classifyCUse(lineText, word.character, word.endCharacter, decl.kind, Boolean(decl.isFunctionLikeMacro));
-      const owner = this.ownerOf(model, word.line);
-      result.push({
-        location: wordLocation(model, word),
-        role,
-        lineText,
-        owner: owner?.decl,
-        ownerModel: owner?.model,
-        ownerName: owner?.decl.name ?? '',
-      });
     }
     return result;
   }
@@ -874,7 +868,7 @@ export class ProjectIndex implements vscode.Disposable {
   declarationsOf(decl: CDecl): CDeclarationEntry[] {
     const fileScoped = /\bstatic\b/.test(decl.storage)
       && (decl.kind === 'function' || decl.kind === 'variable');
-    const entries = (this.nameIndex.get(decl.name) ?? [])
+    const entries = this.store.declarations(decl.name)
       .filter((entry) => isSameKindFamily(entry.decl.kind, decl.kind)
         && (!fileScoped || entry.decl.fileUri === decl.fileUri))
       .map((entry) => ({
@@ -932,9 +926,10 @@ export class ProjectIndex implements vscode.Disposable {
     return [...groups.values()].sort((a, b) => a.decl.name.localeCompare(b.decl.name));
   }
 
-  memberUsesOf(decl: CDecl): CMemberUseEntry[] {
+  memberUsesOf(decl: CDecl, limit: number): { items: CMemberUseEntry[]; truncated: boolean } {
     const groups = new Map<string, CMemberUseEntry>();
-    for (const { model } of this.models.values()) {
+    let collected = 0;
+    files: for (const [model] of this.store.occurrencesFor(decl.name)) {
       for (const access of model.memberAccesses) {
         if (access.owner !== decl.name) {
           continue;
@@ -949,6 +944,7 @@ export class ProjectIndex implements vscode.Disposable {
         if (ownerKey && ownerKey !== declKey(decl)) {
           continue;
         }
+        if (++collected > limit) { break files; }
         const lineText = model.lines[access.line] ?? '';
         const role = classifyMemberUse(lineText, access.memberEnd);
         const key = `${access.member}:${access.operator}`;
@@ -978,7 +974,8 @@ export class ProjectIndex implements vscode.Disposable {
         });
       }
     }
-    return [...groups.values()].sort((a, b) => a.member.localeCompare(b.member));
+    const items = [...groups.values()].sort((a, b) => a.member.localeCompare(b.member));
+    return { items, truncated: collected > limit };
   }
 
   /* ---------------------------------------------------------------- helpers */

@@ -60,6 +60,8 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
       relation.rootKey,
       relation.graph?.lineStyle,
       relation.graph?.arrows,
+      relation.graph?.spacing,
+      relation.showLocations,
       relation.mode,
       relation.depth,
       relation.root.id,
@@ -639,6 +641,12 @@ function createRelationGraph(tile, tabId, { escapeAttr, escapeHtml, send, openNo
     tile,
     menuAction,
     update(relation) {
+      if (!deferredLoading.size && relation.treeId != null && current?.treeId === relation.treeId &&
+          current.layout === relation.layout && current.showLocations === relation.showLocations &&
+          JSON.stringify(current.graph) === JSON.stringify(relation.graph)) {
+        current = relation;
+        return;
+      }
       deferredLoading.clear();
       update(relation);
     },
